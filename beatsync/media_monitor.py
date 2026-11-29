@@ -52,6 +52,7 @@ class BeatSyncConfig:
     hard_cuts_enabled: bool = True
     stage_vj_enabled: bool = True
     dual_mix_enabled: bool = True
+    mandala_enabled: bool = True
 
     @classmethod
     def load(cls, path: pathlib.Path) -> "BeatSyncConfig":

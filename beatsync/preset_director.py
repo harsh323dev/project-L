@@ -551,7 +551,8 @@ class PresetDirector:
             speed, _ = self._inspect_speed_and_bytes(e)
             base = (e.rating / 5.0) + (1.5 * e.reactivity if prefer_reactive else 0.5 * (1.0 - e.reactivity))
             t_mult = self._tempo_match_mult(e, tempo_band)
-            weights.append(max(0.05, base * speed * t_mult))
+            fps_mult = self.brain.preset_speed_bonus(e.path) if self.brain is not None else 1.0
+            weights.append(max(0.05, base * speed * t_mult * fps_mult))
         return random.choices(sample, weights=weights, k=1)[0]
 
     def _build_fused_bytes(

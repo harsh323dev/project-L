@@ -8,5 +8,6 @@
   "start_fullscreen": false,
   "hard_cuts_enabled": true,
   "stage_vj_enabled": true,
-  "dual_mix_enabled": true
+  "dual_mix_enabled": true,
+  "mandala_enabled": true
 }

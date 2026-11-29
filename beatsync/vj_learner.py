@@ -38,6 +38,7 @@ class MixArm:
 class PendingEval:
     ctx: np.ndarray
     arm_key: str
+    preset_path: str
     started_at: float
     target_energy: float
     base_reactivity: float
@@ -74,9 +75,10 @@ class SelfLearningVJBrain:
         self.arm_counts: dict[str, int] = {}
         self.arm_rewards: dict[str, float] = {}
 
-        # Long-term non-repeat memory (persisted across days)
+        # Long-term non-repeat & preset speed memory (persisted across days)
         self.recent_paths: collections.deque[str] = collections.deque(maxlen=1500)
         self.recent_pairs: collections.deque[str] = collections.deque(maxlen=1500)
+        self.preset_fps_scores: dict[str, float] = {}
 
         # Session learning telemetry
         self.drop_updates: int = 0
@@ -115,6 +117,9 @@ class SelfLearningVJBrain:
                 mem = json.loads(self.memory_path.read_text(encoding="utf-8"))
                 self.recent_paths.extend(mem.get("recent_paths", [])[-1500:])
                 self.recent_pairs.extend(mem.get("recent_pairs", [])[-1500:])
+                self.preset_fps_scores = {
+                    str(k): float(v) for k, v in mem.get("preset_fps_scores", {}).items()
+                }
                 self.drop_updates = int(mem.get("drop_updates", 0))
                 self.mix_updates = int(mem.get("mix_updates", 0))
                 self.songs_seen = int(mem.get("songs_seen", 0))
@@ -148,6 +153,7 @@ class SelfLearningVJBrain:
                     {
                         "recent_paths": list(self.recent_paths),
                         "recent_pairs": list(self.recent_pairs),
+                        "preset_fps_scores": self.preset_fps_scores,
                         "drop_updates": self.drop_updates,
                         "mix_updates": self.mix_updates,
                         "songs_seen": self.songs_seen,
@@ -308,6 +314,7 @@ class SelfLearningVJBrain:
         arm: MixArm,
         energy_level: float,
         base_reactivity: float,
+        preset_path: str = "",
     ) -> None:
         if self._pending_eval is not None:
             self._finish_eval(explicit_reward=0.0)
@@ -315,6 +322,7 @@ class SelfLearningVJBrain:
         self._pending_eval = PendingEval(
             ctx=ctx,
             arm_key=key,
+            preset_path=preset_path,
             started_at=now_sec,
             target_energy=energy_level,
             base_reactivity=base_reactivity,
@@ -347,6 +355,11 @@ class SelfLearningVJBrain:
             return
 
         avg_fps = float(np.mean(ev.fps_samples)) if ev.fps_samples else 45.0
+        if ev.preset_path and ev.fps_samples:
+            old_fps = self.preset_fps_scores.get(ev.preset_path, avg_fps)
+            self.preset_fps_scores[ev.preset_path] = round(0.5 * old_fps + 0.5 * avg_fps, 1)
+            if len(self.preset_fps_scores) > 2000:
+                self.preset_fps_scores.pop(next(iter(self.preset_fps_scores)))
         fps_score = 0.55 if avg_fps >= 42.0 else (-0.8 if avg_fps < 28.0 else 0.15)
         avg_en = float(np.mean(ev.energy_samples)) if ev.energy_samples else ev.target_energy
         synergy = 1.0 - abs(avg_en - ev.base_reactivity)
@@ -373,6 +386,40 @@ class SelfLearningVJBrain:
     def record_song_seen(self) -> None:
         self.songs_seen += 1
         self.save()
+
+    def preset_speed_bonus(self, preset_path: str) -> float:
+        """Down-rank presets observed to drop FPS so lag decreases over time."""
+        fps = self.preset_fps_scores.get(preset_path)
+        if fps is None:
+            return 1.0
+        if fps < 32.0:
+            return 0.12
+        if fps < 44.0:
+            return 0.55
+        if fps >= 54.0:
+            return 1.45
+        return 1.10
+
+    def learning_progress(self, ollama_recipes: int = 0) -> tuple[float, str]:
+        """Return normalized maturity (0.0..1.0) and stage label for the AI Learning Mandala."""
+        raw = (
+            self.drop_updates * 0.025
+            + self.mix_updates * 0.020
+            + self.songs_seen * 0.045
+            + ollama_recipes * 0.080
+        )
+        level = float(np.clip(0.05 + min(0.95, raw), 0.05, 1.0))
+        if level < 0.18:
+            stage = "Seed"
+        elif level < 0.42:
+            stage = "Awakening"
+        elif level < 0.68:
+            stage = "Harmonic"
+        elif level < 0.88:
+            stage = "Synaesthesia"
+        else:
+            stage = "Transcendent"
+        return level, stage
 
     def top_learned_summary(self, k: int = 3) -> list[tuple[str, float]]:
         items = [(key, self.arm_rewards[key]) for key in self.arm_rewards if self.arm_counts.get(key, 0) >= 1]

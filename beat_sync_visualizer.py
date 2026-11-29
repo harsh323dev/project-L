@@ -39,6 +39,7 @@ from beatsync.projectm_host import (
     SDLK_f,
     SDLK_h,
     SDLK_l,
+    SDLK_m,
     SDLK_q,
     SDLK_v,
 )
@@ -141,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     host.set_beat_sensitivity(1.30 * args.sensitivity)
     host.stage_vj.enabled = cfg.stage_vj_enabled
+    host.stage_vj.mandala_enabled = cfg.mandala_enabled
 
     now = time.monotonic()
     cmd = director.pick_initial(now)
@@ -190,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
                         director.set_mood(live_cfg.mood)
                         director.hard_cuts_enabled = live_cfg.hard_cuts_enabled
                         host.stage_vj.enabled = live_cfg.stage_vj_enabled
+                        host.stage_vj.mandala_enabled = live_cfg.mandala_enabled
                         cfg.dual_mix_enabled = live_cfg.dual_mix_enabled
                         host.set_standby_live(cfg.dual_mix_enabled)
                         analyzer.set_sensitivity(live_cfg.sensitivity)
@@ -289,6 +292,12 @@ def main(argv: list[str] | None = None) -> int:
                         cfg.stage_vj_enabled = host.stage_vj.enabled
                         cfg.save(cfg_path)
                         last_cfg_mtime = cfg_path.stat().st_mtime if cfg_path.exists() else last_cfg_mtime
+                    elif sym == SDLK_m:
+                        host.stage_vj.mandala_enabled = not host.stage_vj.mandala_enabled
+                        cfg = BeatSyncConfig.load(cfg_path)
+                        cfg.mandala_enabled = host.stage_vj.mandala_enabled
+                        cfg.save(cfg_path)
+                        last_cfg_mtime = cfg_path.stat().st_mtime if cfg_path.exists() else last_cfg_mtime
                     elif sym in (SDLK_1, SDLK_2, SDLK_3, SDLK_4, SDLK_5):
                         new_mood = MOODS[sym - SDLK_1]
                         director.set_mood(new_mood)
@@ -381,6 +390,7 @@ def main(argv: list[str] | None = None) -> int:
                     arm=cur_arm,
                     energy_level=state.energy_level,
                     base_reactivity=decision.preset.reactivity,
+                    preset_path=decision.preset.path,
                 )
 
                 if decision.from_standby and host.is_standby_ready():
@@ -439,6 +449,7 @@ def main(argv: list[str] | None = None) -> int:
                 elif state.musical_state == "CHILL":
                     dual_mix = 0.20
 
+            brain_level, brain_stage = brain.learning_progress(len(ollama.recipes_by_signature))
             mix_idx = BLEND_MODES.index(cur_arm.blend_mode) if cur_arm.blend_mode in BLEND_MODES else 0
             host.stage_vj.update(
                 dt=frame_dt,
@@ -455,6 +466,7 @@ def main(argv: list[str] | None = None) -> int:
                 dual_mix_target=dual_mix,
                 mix_mode_idx=mix_idx,
                 fx_intensity=cur_arm.fx_intensity,
+                brain_level=brain_level,
             )
             host.render_frame(mood=director.mood)
 
@@ -469,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
                 p = director.current
                 w_fps = host.active_worker_fps()
                 host.set_title(
-                    f"[{state.musical_state} | {state.bpm:.0f} BPM | {w_fps:.0f} FPS | {director.mood.upper()}{lock_tag}] "
+                    f"[{state.musical_state} | {state.bpm:.0f} BPM | {w_fps:.0f} FPS | AI:{brain_stage} | {director.mood.upper()}{lock_tag}] "
                     f"{p.category}: {p.name} [{cur_arm.blend_mode}]{track_tag}"
                 )
 

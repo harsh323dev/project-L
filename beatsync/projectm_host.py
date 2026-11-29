@@ -46,6 +46,7 @@ SDLK_d = ord("d")
 SDLK_f = ord("f")
 SDLK_h = ord("h")
 SDLK_l = ord("l")
+SDLK_m = ord("m")
 SDLK_q = ord("q")
 SDLK_v = ord("v")
 SDLK_RIGHT = 0x4000004F

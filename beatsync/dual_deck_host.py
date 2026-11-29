@@ -252,6 +252,7 @@ class DualDeckHost:
         gen = self._gen_counter
         self._deck_expected_gen[standby] = gen
         self._standby_dual_live = keep_live
+        self._pipes[standby].send(("set_fps", 30))
         self._pipes[standby].send(("load", gen, preset_bytes, str(preset_path), bool(keep_live)))
         return gen
 
@@ -264,6 +265,7 @@ class DualDeckHost:
         standby = 1 - self._active_idx
         self._standby_dual_live = bool(live)
         try:
+            self._pipes[standby].send(("set_fps", 30))
             self._pipes[standby].send(("set_active", bool(live)))
         except Exception:
             pass
@@ -275,9 +277,9 @@ class DualDeckHost:
             return False
         if smooth and self.stage_vj.enabled:
             self.stage_vj.begin_crossfade(soft_duration, radial_wipe=radial_wipe)
+        self._pipes[standby].send(("set_fps", 60))
         self._pipes[standby].send(("set_active", True))
         self._active_idx = standby
-        # Force fresh upload of new active deck onto texture A
         self._last_seq[standby] = -1
         return True
 

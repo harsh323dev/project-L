@@ -309,6 +309,7 @@ class BeatSyncTrayApp:
         self._var_hard_cuts = tk.BooleanVar(value=self.cfg.hard_cuts_enabled)
         self._var_stage_vj = tk.BooleanVar(value=self.cfg.stage_vj_enabled)
         self._var_dual_mix = tk.BooleanVar(value=self.cfg.dual_mix_enabled)
+        self._var_mandala = tk.BooleanVar(value=self.cfg.mandala_enabled)
         self._var_start_fs = tk.BooleanVar(value=self.cfg.start_fullscreen)
         self._var_win_startup = tk.BooleanVar(value=is_startup_enabled())
 
@@ -318,6 +319,7 @@ class BeatSyncTrayApp:
             ("Beat-Drop Hard Cuts", self._var_hard_cuts, self._save_toggles),
             ("Stage VJ Camera FX (Beat Zoom / Shockwave / Kaleido)", self._var_stage_vj, self._save_toggles),
             ("Live Dual-Deck Preset Blending (Infinite Mix)", self._var_dual_mix, self._save_toggles),
+            ("AI Learning Mandala (Evolves With Brain & Ollama)", self._var_mandala, self._save_toggles),
             ("Always Open in Fullscreen", self._var_start_fs, self._save_toggles),
             ("Run in Tray on Windows Startup", self._var_win_startup, self._toggle_startup_var),
         ]:
@@ -442,16 +444,18 @@ class BeatSyncTrayApp:
         self._var_hard_cuts.set(self.cfg.hard_cuts_enabled)
         self._var_stage_vj.set(self.cfg.stage_vj_enabled)
         self._var_dual_mix.set(self.cfg.dual_mix_enabled)
+        self._var_mandala.set(self.cfg.mandala_enabled)
         self._var_start_fs.set(self.cfg.start_fullscreen)
         self._var_win_startup.set(is_startup_enabled())
         self._track_lbl.config(text=self._now_playing[:52])
         self._brain._load()
         ol_tag = self._ollama.model_name if self._ollama.available else "standby"
+        b_lvl, b_stage = self._brain.learning_progress(len(self._ollama.recipes_by_signature))
         self._brain_lbl.config(
             text=(
-                f"Brain: {self._brain.songs_seen} songs | {self._brain.drop_updates} drops | "
-                f"{self._brain.mix_updates} mixes ({self._brain.avg_synergy*100:.0f}%) | Ollama: {ol_tag}"
-            )[:64]
+                f"Mandala: {b_stage} ({b_lvl*100:.0f}%) | {self._brain.drop_updates} drops | "
+                f"{self._brain.mix_updates} mixes | Ollama: {ol_tag}"
+            )[:68]
         )
 
     def show_panel(self) -> None:
@@ -496,6 +500,7 @@ class BeatSyncTrayApp:
         self.cfg.hard_cuts_enabled = bool(self._var_hard_cuts.get())
         self.cfg.stage_vj_enabled = bool(self._var_stage_vj.get())
         self.cfg.dual_mix_enabled = bool(self._var_dual_mix.get())
+        self.cfg.mandala_enabled = bool(self._var_mandala.get())
         self.cfg.start_fullscreen = bool(self._var_start_fs.get())
         if self.cfg.auto_launch_on_music:
             self._manually_closed = False

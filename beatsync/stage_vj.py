@@ -1,11 +1,12 @@
-"""OpenGL 3.3 Dual-Deck Stage VJ Compositor with Shockwaves, Live Blending & Trails.
+"""OpenGL 3.3 Dual-Deck Stage VJ Compositor + Evolving AI Learning Mandala.
 
-Renders frames from isolated Deck A and Deck B shared-memory textures at locked
-45-60+ FPS regardless of background shader compilation, adding:
-  - Live dual-preset GPU blending (screen, prism difference, beat-pulse, radial, kaleido)
+Renders isolated Deck A and Deck B shared-memory textures at locked 60 FPS,
+combining:
+  - Live dual-deck blending (screen, prism_diff, beat_pulse, radial_mix, kaleido_fusion)
   - Zero-lag GPU crossfades between decks
   - Expanding radial Drop Shockwave ring + zoom slam + strobe bloom
-  - Beat-synced zoom in/out, swirl, RGB prism split, hue drift, and neon trail echo
+  - Evolving Sacred-Geometry AI Mandala whose complexity, symmetry folds,
+    and psychedelic iridescence grow directly with SelfLearningVJBrain + Ollama
 """
 
 from __future__ import annotations
@@ -53,11 +54,12 @@ _FRAG_SRC = b"""#version 330 core
 in vec2 v_uv;
 out vec4 fragColor;
 
-uniform sampler2D u_tex_a;       // Primary active deck
-uniform sampler2D u_tex_b;       // Secondary live / preloaded deck
-uniform sampler2D u_outgoing;    // Snapshot outgoing frame for crossfade
-uniform sampler2D u_trail;       // Previous composited frame for feedback trails
+uniform sampler2D u_tex_a;
+uniform sampler2D u_tex_b;
+uniform sampler2D u_outgoing;
+uniform sampler2D u_trail;
 
+uniform float u_time;
 uniform float u_zoom;
 uniform float u_angle;
 uniform float u_kaleido;
@@ -67,13 +69,16 @@ uniform float u_hue_shift;
 uniform float u_flash;
 uniform float u_vignette;
 uniform float u_aspect;
-uniform float u_xfade_alpha;   // 1.0 = fully live
-uniform float u_xfade_style;   // 0 = smooth, 1 = radial iris
-uniform float u_trail_mix;     // feedback echo amount
-uniform float u_mix_amt;       // 0.0 = single deck, >0 = live dual-deck blend
-uniform int   u_mix_mode;      // 0..4 blend mode
-uniform float u_shockwave;     // 0.0..1.3 expanding drop shockwave radius
-uniform float u_shock_amp;     // strength of drop shockwave
+uniform float u_xfade_alpha;
+uniform float u_xfade_style;
+uniform float u_trail_mix;
+uniform float u_mix_amt;
+uniform int   u_mix_mode;
+uniform float u_shockwave;
+uniform float u_shock_amp;
+uniform float u_kick;
+uniform float u_brain_level;     // 0.0 (newborn) .. 1.0 (transcendent)
+uniform float u_mandala_amt;     // 0.0 = off, >0 = overlay intensity
 
 vec3 shiftHue(vec3 col, float angle) {
     const vec3 k = vec3(0.57735, 0.57735, 0.57735);
@@ -85,7 +90,6 @@ vec2 transformUV(vec2 uv, float zoom, float angle, float kaleido, float folds) {
     vec2 p = uv - 0.5;
     p.x *= u_aspect;
 
-    // Expanding Beat Drop Shockwave ring distortion
     if (u_shock_amp > 0.001) {
         float dist = length(p);
         float ring = exp(-pow((dist - u_shockwave) * 9.0, 2.0));
@@ -127,28 +131,57 @@ vec3 blendDecks(vec3 a, vec3 b, vec2 uv, float amt, int mode) {
     if (amt <= 0.002) return a;
     vec3 mixed = a;
     if (mode == 0) {
-        // Screen luminous blend
         vec3 scr = 1.0 - (1.0 - a) * (1.0 - b);
         mixed = mix(a, scr, amt);
     } else if (mode == 1) {
-        // Psychedelic prism difference + max
         vec3 diff = abs(a - b) * 1.15;
         vec3 hi = max(a, b);
         mixed = mix(a, mix(hi, diff, 0.48), amt);
     } else if (mode == 2) {
-        // Beat-pulse additive fusion
         mixed = mix(a, clamp(a * 0.8 + b * 0.85, 0.0, 1.0), amt);
     } else if (mode == 3) {
-        // Radial inner/outer dual-world mix
         float r = length((uv - 0.5) * vec2(u_aspect, 1.0));
         float mask = smoothstep(0.18, 0.62, r);
         mixed = mix(a, b, mask * amt);
     } else {
-        // Dual mirror luma fusion
         float luma_b = dot(b, vec3(0.299, 0.587, 0.114));
         mixed = mix(a, max(a, b * (0.7 + luma_b)), amt);
     }
     return mixed;
+}
+
+// Procedural Sacred-Geometry Mandala that evolves with AI learning progress
+vec3 computeMandala(vec2 uv, float level, float kick, float t) {
+    vec2 p = (uv - 0.5) * vec2(u_aspect, 1.0);
+    float r = length(p);
+    float a = atan(p.y, p.x);
+
+    // Symmetry grows from 4 -> 6 -> 8 -> 12 folds as the brain trains
+    float folds = 4.0 + floor(clamp(level, 0.0, 1.0) * 4.0) * 2.0;
+    float spin = t * (0.22 + 0.35 * level);
+
+    // Layer 1: Breathing Lotus Petals
+    float petal_wave = cos(folds * (a + spin) + sin(r * 10.0 - t * 1.8) * (0.4 + 1.2 * level));
+    float ring1 = smoothstep(0.06, 0.0, abs(r - (0.22 + 0.06 * kick) - 0.06 * petal_wave));
+
+    // Layer 2 (Awakening > 0.2): Counter-rotating Yantra Lattice
+    float yantra_w = smoothstep(0.18, 0.45, level);
+    float folds2 = folds + 2.0;
+    float lattice = abs(sin(r * (14.0 + 10.0 * level) - t * 2.2 + 0.8 * cos(folds2 * (a - spin * 0.7))));
+    float ring2 = smoothstep(0.12, 0.0, lattice) * smoothstep(0.75, 0.08, r) * yantra_w;
+
+    // Layer 3 (Harmonic > 0.5): Recursive Flower-of-Life Interference
+    float harm_w = smoothstep(0.45, 0.85, level);
+    float flower = sin(r * 26.0 - t * 3.0) * cos(folds * a + sin(r * 12.0));
+    float ring3 = smoothstep(0.15, 0.0, abs(flower - 0.35)) * smoothstep(0.85, 0.12, r) * harm_w;
+
+    // Outer halo framing the stage without obscuring center
+    float halo_mask = smoothstep(0.03, 0.22, r) * smoothstep(0.95, 0.35, r);
+    float intensity = (ring1 * 0.65 + ring2 * 0.55 + ring3 * 0.65) * (0.55 + 0.55 * kick) * halo_mask;
+
+    // Iridescent psychedelic palette cycling
+    vec3 pal = 0.5 + 0.5 * cos(6.28318 * (r * 1.1 - t * 0.16 + level * 0.4 + vec3(0.00, 0.33, 0.67)));
+    return pal * intensity;
 }
 
 void main() {
@@ -157,13 +190,11 @@ void main() {
 
     vec3 col = col_a;
     if (u_mix_amt > 0.002) {
-        // Secondary deck rotates slightly counter-phase for trippy moire/fusion
         vec2 uv_b = transformUV(v_uv, u_zoom * 1.03, -u_angle * 0.8, u_kaleido * 0.7, u_kaleido_folds);
         vec3 col_b = samplePrism(u_tex_b, uv_b, u_prism * 1.2);
         col = blendDecks(col_a, col_b, v_uv, u_mix_amt, u_mix_mode);
     }
 
-    // GPU crossfade from outgoing snapshot
     if (u_xfade_alpha < 0.999) {
         float out_zoom = 1.0 + (1.0 - u_xfade_alpha) * 0.16;
         vec2 uv_out = (v_uv - 0.5) / out_zoom + 0.5;
@@ -178,18 +209,23 @@ void main() {
         col = mix(col_out, col, w);
     }
 
-    // Subtle temporal feedback trail echo
     if (u_trail_mix > 0.002) {
         vec2 uv_tr = (v_uv - 0.5) / 1.013 + 0.5;
         vec3 prev_col = texture(u_trail, uv_tr).rgb;
         col = mix(col, max(col, prev_col * 0.96), u_trail_mix);
     }
 
+    // Weave the Evolving AI Learning Mandala harmoniously into the stage visual
+    if (u_mandala_amt > 0.005) {
+        vec3 mandala = computeMandala(v_uv, u_brain_level, u_kick, u_time);
+        vec3 scr_m = 1.0 - (1.0 - col) * (1.0 - mandala);
+        col = mix(col, scr_m + mandala * 0.22, u_mandala_amt);
+    }
+
     if (abs(u_hue_shift) > 0.001) {
         col = clamp(shiftHue(col, u_hue_shift), 0.0, 1.0);
     }
 
-    // Shockwave bright edge ring glow
     if (u_shock_amp > 0.001) {
         float dist = length((v_uv - 0.5) * vec2(u_aspect, 1.0));
         float ring = exp(-pow((dist - u_shockwave) * 11.0, 2.0));
@@ -212,12 +248,13 @@ void main() {
 
 
 class StageVJCompositor:
-    """Renders dual-deck textures through a GPU festival Stage VJ shader."""
+    """Renders dual-deck textures + evolving AI Mandala through OpenGL 3.3."""
 
     def __init__(self, sdl_dll: ctypes.CDLL, win_w: int, win_h: int, deck_w: int, deck_h: int) -> None:
         self.sdl = sdl_dll
         self.gl = ctypes.WinDLL("opengl32.dll")
         self.enabled = True
+        self.mandala_enabled = True
         self._ready = False
         self._tex_a = ctypes.c_uint(0)
         self._tex_b = ctypes.c_uint(0)
@@ -231,7 +268,6 @@ class StageVJCompositor:
         self._deck_w = max(64, int(deck_w))
         self._deck_h = max(64, int(deck_h))
 
-        # Live animated VJ parameters
         self._time = 0.0
         self._zoom = 1.0
         self._angle = 0.0
@@ -246,8 +282,9 @@ class StageVJCompositor:
         self._has_trail = False
         self._shockwave = 0.0
         self._shock_amp = 0.0
+        self._brain_level = 0.05
+        self._mandala_amt = 0.35
 
-        # Dual-deck live blending & GPU crossfade state
         self._mix_amt = 0.0
         self._mix_mode = 0
         self._xfade_alpha = 1.0
@@ -360,6 +397,7 @@ class StageVJCompositor:
         self._u_tex_b = self._glGetUniformLocation(prog, b"u_tex_b")
         self._u_outgoing = self._glGetUniformLocation(prog, b"u_outgoing")
         self._u_trail = self._glGetUniformLocation(prog, b"u_trail")
+        self._u_time = self._glGetUniformLocation(prog, b"u_time")
         self._u_zoom = self._glGetUniformLocation(prog, b"u_zoom")
         self._u_angle = self._glGetUniformLocation(prog, b"u_angle")
         self._u_kaleido = self._glGetUniformLocation(prog, b"u_kaleido")
@@ -376,6 +414,9 @@ class StageVJCompositor:
         self._u_mix_mode = self._glGetUniformLocation(prog, b"u_mix_mode")
         self._u_shockwave = self._glGetUniformLocation(prog, b"u_shockwave")
         self._u_shock_amp = self._glGetUniformLocation(prog, b"u_shock_amp")
+        self._u_kick = self._glGetUniformLocation(prog, b"u_kick")
+        self._u_brain_level = self._glGetUniformLocation(prog, b"u_brain_level")
+        self._u_mandala_amt = self._glGetUniformLocation(prog, b"u_mandala_amt")
 
         self._glGenVertexArrays(1, ctypes.byref(self._vao))
         self.gl.glGenTextures(1, ctypes.byref(self._tex_a))
@@ -455,9 +496,11 @@ class StageVJCompositor:
         dual_mix_target: float = 0.0,
         mix_mode_idx: int = 0,
         fx_intensity: float = 1.0,
+        brain_level: float = 0.05,
     ) -> None:
         dt = float(np.clip(dt, 0.001, 0.1))
         self._time += dt
+        self._brain_level = float(np.clip(brain_level, 0.0, 1.0))
 
         if self._xfade_alpha < 1.0:
             self._xfade_alpha = min(1.0, self._xfade_alpha + dt / max(0.15, self._xfade_dur))
@@ -491,6 +534,7 @@ class StageVJCompositor:
             self._trail_mix = 0.0
             self._mix_amt = dual_mix_target
             self._mix_mode = mix_mode_idx
+            self._mandala_amt = (0.25 + 0.55 * self._brain_level) if self.mandala_enabled else 0.0
             return
 
         if musical_state == "SILENT":
@@ -498,31 +542,31 @@ class StageVJCompositor:
             target_angle = 0.0
             target_kaleido = 0.0
             target_vig = 0.0
-            target_trail = 0.06
+            target_trail = 0.0
         elif musical_state == "BUILDUP":
             target_zoom = 1.04 + 0.26 * buildup_progress + 0.05 * self._kick_env
             target_angle = (0.06 + 0.16 * buildup_progress) * math.sin(self._time * beat_hz * 1.5)
             target_kaleido = (0.36 * buildup_progress) if mood == "psychedelic" else 0.0
             target_vig = 0.45 * buildup_progress
-            target_trail = 0.16 + 0.16 * buildup_progress
+            target_trail = 0.15 + 0.14 * buildup_progress
         elif musical_state in ("DROP", "PEAK"):
             target_zoom = 1.03 + 0.18 * self._kick_env + 0.05 * bass_norm
             target_angle = 0.075 * psy_mult * self._sway_dir * self._kick_env + 0.03 * math.sin(self._time * beat_hz * 0.5)
             target_kaleido = (0.48 * self._kick_env + 0.20) if mood in ("psychedelic", "party") else 0.0
             target_vig = 0.14
-            target_trail = 0.20 if mood == "psychedelic" else 0.13
+            target_trail = 0.18 if mood == "psychedelic" else 0.12
         elif musical_state == "CHILL":
             target_zoom = 1.02 + 0.04 * math.sin(self._time * beat_hz * 0.5) + 0.03 * self._kick_env
             target_angle = 0.025 * math.sin(self._time * 0.45)
             target_kaleido = 0.16 * (0.5 + 0.5 * math.sin(self._time * 0.25)) if mood == "psychedelic" else 0.0
             target_vig = 0.05
-            target_trail = 0.22 if mood == "psychedelic" else 0.12
+            target_trail = 0.16 if mood == "psychedelic" else 0.08
         else:  # GROOVE
             target_zoom = 1.01 + 0.10 * self._kick_env + 0.03 * math.sin(self._time * beat_hz)
             target_angle = 0.048 * psy_mult * math.sin(self._time * beat_hz * 0.5)
             target_kaleido = (0.24 * self._kick_env) if mood == "psychedelic" and energy_level > 0.38 else 0.0
             target_vig = 0.08
-            target_trail = 0.15 if mood == "psychedelic" else 0.09
+            target_trail = 0.14 if mood == "psychedelic" else 0.08
 
         lerp_z = 1.0 - math.exp(-dt * (15.0 if musical_state in ("DROP", "PEAK") else 9.0))
         lerp_a = 1.0 - math.exp(-dt * 8.0)
@@ -532,11 +576,19 @@ class StageVJCompositor:
         self._vignette += (target_vig - self._vignette) * (1.0 - math.exp(-dt * 4.0))
         self._trail_mix += (target_trail - self._trail_mix) * (1.0 - math.exp(-dt * 3.0))
 
-        # Beat-reactive dual-deck blend modulation
         beat_boost = 0.22 * self._kick_env if dual_mix_target > 0.05 else 0.0
         target_mix = min(0.95, dual_mix_target + beat_boost)
         self._mix_amt += (target_mix - self._mix_amt) * (1.0 - math.exp(-dt * 6.0))
         self._mix_mode = int(mix_mode_idx)
+
+        # Mandala visibility grows smoothly as AI brain & Ollama learn
+        if self.mandala_enabled:
+            base_m = 0.22 + 0.62 * self._brain_level
+            if musical_state in ("DROP", "PEAK"):
+                base_m = min(1.0, base_m + 0.18)
+            self._mandala_amt = base_m
+        else:
+            self._mandala_amt = 0.0
 
         if mood in ("psychedelic", "party"):
             hue_speed = (0.20 + 0.62 * min(1.0, mid * 3.0 + high * 4.0)) * fx_intensity
@@ -569,6 +621,7 @@ class StageVJCompositor:
         self._glUniform1i(self._u_tex_b, 1)
         self._glUniform1i(self._u_outgoing, 2)
         self._glUniform1i(self._u_trail, 3)
+        self._glUniform1f(self._u_time, self._time)
 
         if self.enabled:
             self._glUniform1f(self._u_zoom, self._zoom)
@@ -600,13 +653,16 @@ class StageVJCompositor:
         self._glUniform1f(self._u_xfade_style, self._xfade_style)
         self._glUniform1f(self._u_mix_amt, self._mix_amt)
         self._glUniform1i(self._u_mix_mode, self._mix_mode)
+        self._glUniform1f(self._u_kick, self._kick_env)
+        self._glUniform1f(self._u_brain_level, self._brain_level)
+        self._glUniform1f(self._u_mandala_amt, self._mandala_amt)
 
         self._glBindVertexArray(self._vao.value)
         self.gl.glDrawArrays(_GL_TRIANGLES, 0, 3)
         self._glBindVertexArray(0)
         self._glUseProgram(0)
 
-        if self.enabled:
+        if self.enabled and self._trail_mix > 0.01:
             self._glActiveTexture(_GL_TEXTURE3)
             self.gl.glBindTexture(_GL_TEXTURE_2D, self._tex_trail.value)
             self.gl.glCopyTexSubImage2D(_GL_TEXTURE_2D, 0, 0, 0, 0, 0, self._win_w, self._win_h)
