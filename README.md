@@ -1,4 +1,4 @@
-# Project L, predecessor of M
+# Project L, successor of M
 
 A lagless, self-learning, beat- and drop-synced festival VJ visualizer built on top of `projectM-4` (`SDL2` + `OpenGL 3.3`), Windows WASAPI loopback audio, and the **9,727 Cream of the Crop** MilkDrop presets.
 
