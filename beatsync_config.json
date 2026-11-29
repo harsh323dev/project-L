@@ -1,0 +1,12 @@
+{
+  "mood": "psychedelic",
+  "sensitivity": 2.3,
+  "min_beats": 16,
+  "auto_launch_on_music": true,
+  "auto_hide_on_silence": true,
+  "silence_hide_seconds": 25,
+  "start_fullscreen": false,
+  "hard_cuts_enabled": true,
+  "stage_vj_enabled": true,
+  "dual_mix_enabled": true
+}
