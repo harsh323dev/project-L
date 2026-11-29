@@ -387,13 +387,16 @@ class PresetDirector:
                 energy_level=energy_level,
             )
 
-        # 5. LONG-SECTION EVOLUTION ONLY (after >= 48-64 beats / 55s of unchanged section)
+        # 5. LONG-SECTION EVOLUTION â€” adaptive dwell window driven by BPM, energy & loop-stagnation
         if musical_state not in ("SILENT", "BUILDUP"):
-            long_beats = max(48, self.min_phrase_beats * 3)
+            max_dwell = self._adaptive_max_dwell(bpm, energy_level)
+            # Minimum beat count is shorter (28) so loopy presets can't survive on a bare timer
+            long_beats = max(28, self.min_phrase_beats * 2)
             beat_ready = (is_beat and self._beats_since_switch >= long_beats) or (
                 near_next_beat and self._beats_since_switch >= long_beats - 1
             )
-            if (beat_ready and elapsed >= 35.0) or elapsed >= 55.0:
+            # Hard outer cap: never stay past max_dwell seconds regardless of beat count
+            if (beat_ready and elapsed >= max_dwell * 0.60) or elapsed >= max_dwell:
                 state_key = musical_state if musical_state in ("DROP", "PEAK", "GROOVE", "CHILL") else "GROOVE"
                 preset = self._select_candidate(
                     self._mood_tiers(state_key),
@@ -434,6 +437,21 @@ class PresetDirector:
         self.standby_for_state = "DROP"
         self.standby_tempo_band = tempo_band
         return preset, fused_bytes, accent_name
+
+    def _adaptive_max_dwell(self, bpm: float, energy_level: float) -> float:
+        """Compute maximum dwell time (seconds) for the current preset.
+        Factors: BPM (fast music â†’ shorter stays), energy (high energy â†’ shorter),
+        and per-preset visual stagnation / loop penalty from the brain's learned memory."""
+        # Base: 28s at peak energy, 42s at chill; fast tracks shrink it further
+        base = 42.0 - 14.0 * float(min(1.0, max(0.0, energy_level)))
+        bpm_factor = max(0.55, 1.0 - (max(0.0, bpm - 110.0) / 180.0))
+        base = base * bpm_factor
+        # Loop/stagnation penalty: loopy presets get a much shorter max dwell
+        loop_mult = 1.0
+        if self.brain is not None and self.current is not None:
+            loop_mult = self.brain.preset_loop_penalty(self.current.path)
+        # Clamp: 10s minimum so even loopy presets get one fair phrase; 42s hard cap
+        return float(max(10.0, min(42.0, base * loop_mult)))
 
     def _mood_tiers(self, state: str) -> list[str]:
         if self.mood == "party":
@@ -552,7 +570,9 @@ class PresetDirector:
             base = (e.rating / 5.0) + (1.5 * e.reactivity if prefer_reactive else 0.5 * (1.0 - e.reactivity))
             t_mult = self._tempo_match_mult(e, tempo_band)
             fps_mult = self.brain.preset_speed_bonus(e.path) if self.brain is not None else 1.0
-            weights.append(max(0.05, base * speed * t_mult * fps_mult))
+            # Down-weight visually loopy/static presets in selection too (not only dwell)
+            loop_mult = self.brain.preset_loop_penalty(e.path) if self.brain is not None else 1.0
+            weights.append(max(0.05, base * speed * t_mult * fps_mult * loop_mult))
         return random.choices(sample, weights=weights, k=1)[0]
 
     def _build_fused_bytes(
@@ -657,3 +677,4 @@ class PresetDirector:
             accent_name=accent_name,
             from_standby=False,
         )
+

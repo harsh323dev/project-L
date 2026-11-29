@@ -171,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     last_cfg_mtime = cfg_path.stat().st_mtime if cfg_path.exists() else 0.0
     last_active_audio_at = now
     last_frame_time = now
+    last_stagnation_poll = now  # stagnation sampling (every 2s)
     target_dt = 1.0 / max(45, args.fps)
     running = True
     exit_code = 0
@@ -337,6 +338,12 @@ def main(argv: list[str] | None = None) -> int:
             analyzer.learned_drop_weights = brain.drop_w
             analyzer.learned_drop_bias = brain.drop_b
             brain.observe_frame_eval(now, host.active_worker_fps(), state.energy_level)
+
+            # Visual stagnation poll every 2s: teach brain which presets loop visually
+            if (now - last_stagnation_poll) >= 2.0 and director.current is not None:
+                last_stagnation_poll = now
+                stag = host.active_stagnation_score()
+                brain.record_visual_stagnation(director.current.path, stag)
 
             if state.musical_state != "SILENT":
                 last_active_audio_at = now

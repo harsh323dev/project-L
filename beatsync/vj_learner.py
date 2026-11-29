@@ -79,6 +79,8 @@ class SelfLearningVJBrain:
         self.recent_paths: collections.deque[str] = collections.deque(maxlen=1500)
         self.recent_pairs: collections.deque[str] = collections.deque(maxlen=1500)
         self.preset_fps_scores: dict[str, float] = {}
+        # Visual stagnation / loop-pattern memory: EMA of frame-diff stagnation score (0=still, 1=lively)
+        self.preset_loop_scores: dict[str, float] = {}
 
         # Session learning telemetry
         self.drop_updates: int = 0
@@ -120,6 +122,9 @@ class SelfLearningVJBrain:
                 self.preset_fps_scores = {
                     str(k): float(v) for k, v in mem.get("preset_fps_scores", {}).items()
                 }
+                self.preset_loop_scores = {
+                    str(k): float(v) for k, v in mem.get("preset_loop_scores", {}).items()
+                }
                 self.drop_updates = int(mem.get("drop_updates", 0))
                 self.mix_updates = int(mem.get("mix_updates", 0))
                 self.songs_seen = int(mem.get("songs_seen", 0))
@@ -154,6 +159,7 @@ class SelfLearningVJBrain:
                         "recent_paths": list(self.recent_paths),
                         "recent_pairs": list(self.recent_pairs),
                         "preset_fps_scores": self.preset_fps_scores,
+                        "preset_loop_scores": self.preset_loop_scores,
                         "drop_updates": self.drop_updates,
                         "mix_updates": self.mix_updates,
                         "songs_seen": self.songs_seen,
@@ -399,6 +405,32 @@ class SelfLearningVJBrain:
         if fps >= 54.0:
             return 1.45
         return 1.10
+
+    def record_visual_stagnation(self, preset_path: str, stagnation_score: float) -> None:
+        """EMA-update per-preset visual stagnation score (0=totally still/loopy, 1=lively/moving).
+        Called roughly every 2s while a preset is on screen. Persisted across sessions."""
+        if not preset_path:
+            return
+        old = self.preset_loop_scores.get(preset_path, stagnation_score)
+        # Slow EMA (alpha=0.25) so a single loopy moment doesn't permanently kill a preset
+        self.preset_loop_scores[preset_path] = round(0.75 * old + 0.25 * float(np.clip(stagnation_score, 0.0, 1.0)), 4)
+        if len(self.preset_loop_scores) > 3000:
+            self.preset_loop_scores.pop(next(iter(self.preset_loop_scores)))
+
+    def preset_loop_penalty(self, preset_path: str) -> float:
+        """Return a dwell-time multiplier for this preset.
+        Loopy / static presets (score<0.18) get 0.35x max dwell, lively ones (>0.60) get 1.0x.
+        Unknown presets default to 1.0 (neutral) until seen."""
+        score = self.preset_loop_scores.get(preset_path)
+        if score is None:
+            return 1.0  # never seen – give it a fair first listen
+        if score < 0.12:
+            return 0.28  # very loopy / nearly still – cut fast
+        if score < 0.25:
+            return 0.45
+        if score < 0.45:
+            return 0.70
+        return 1.0  # lively – let it breathe
 
     def learning_progress(self, ollama_recipes: int = 0) -> tuple[float, str]:
         """Return normalized maturity (0.0..1.0) and stage label for the AI Learning Mandala."""

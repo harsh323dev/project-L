@@ -297,6 +297,23 @@ class DualDeckHost:
     def last_compile_ms(self) -> int:
         return int(self._hdrs[self._active_idx][4])
 
+    def active_stagnation_score(self) -> float:
+        """Return a 0..1 liveness score for the active deck's latest frame pair.
+        1.0 = lots of pixel movement (lively), 0.0 = perfectly still (loopy/static).
+        Uses the two PBO slots already in shared memory – zero extra GPU work."""
+        act = self._active_idx
+        try:
+            slot0 = self._slots[act][0]
+            slot1 = self._slots[act][1]
+            # Sample a 64x36 grid (every 15th pixel) for speed – enough to judge motion
+            s0 = slot0[::15, ::15, :3].astype(np.int16)
+            s1 = slot1[::15, ::15, :3].astype(np.int16)
+            mean_diff = float(np.mean(np.abs(s0 - s1)))
+            # Normalise: diff of ~8 counts per channel (out of 255) → score ~1.0
+            return float(np.clip(mean_diff / 8.0, 0.0, 1.0))
+        except Exception:
+            return 0.5  # unknown → neutral
+
     def push_audio_stereo(self, stereo_f32: np.ndarray) -> None:
         if stereo_f32.size == 0:
             return
