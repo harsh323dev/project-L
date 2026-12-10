@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 import pathlib
+import threading
 import time
 import psutil
 import win32com.client
@@ -75,7 +76,7 @@ class BeatSyncConfig:
 
 
 class MediaTrackMonitor:
-    """Watches Windows media player window titles (VLC, Spotify, etc.) for song changes."""
+    """Watches Windows media player window titles (VLC, Spotify, etc.) asynchronously."""
 
     def __init__(self, poll_interval: float = 1.2) -> None:
         self.poll_interval = poll_interval
@@ -83,6 +84,9 @@ class MediaTrackMonitor:
         self._pid_cache: dict[int, str] = {}
         self._last_signature: str | None = None
         self.now_playing: str | None = None
+        self._pending_changed: bool = False
+        self._polling: bool = False
+        self._lock = threading.Lock()
 
     def _proc_name(self, pid: int) -> str:
         if pid in self._pid_cache:
@@ -96,47 +100,56 @@ class MediaTrackMonitor:
         self._pid_cache[pid] = name
         return name
 
-    def check_track_change(self, now_sec: float) -> tuple[bool, str | None]:
-        """Return (changed, track_label) when a media app changes its active title."""
-        if (now_sec - self._last_poll) < self.poll_interval:
-            return False, self.now_playing
-        self._last_poll = now_sec
-
-        found: list[tuple[int, str, str]] = []
-
-        def _enum_cb(hwnd, _):
-            if not win32gui.IsWindowVisible(hwnd):
-                return
-            title = (win32gui.GetWindowText(hwnd) or "").strip()
-            if not title or len(title) < 3:
-                return
-            _, pid = win32process.GetWindowThreadProcessId(hwnd)
-            pname = self._proc_name(pid)
-            if pname in _MEDIA_APPS:
-                if title.lower() not in _IDLE_TITLES:
-                    found.append((0, _MEDIA_APPS[pname], title))
-            elif pname in _BROWSER_APPS and any(
-                tag in title.lower() for tag in ("youtube", "spotify", "soundcloud", "music")
-            ):
-                found.append((1, pname.replace(".exe", "").title(), title))
-
+    def _poll_worker(self) -> None:
         try:
+            found: list[tuple[int, str, str]] = []
+
+            def _enum_cb(hwnd, _):
+                if not win32gui.IsWindowVisible(hwnd):
+                    return
+                title = (win32gui.GetWindowText(hwnd) or "").strip()
+                if not title or len(title) < 3:
+                    return
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                pname = self._proc_name(pid)
+                if pname in _MEDIA_APPS:
+                    if title.lower() not in _IDLE_TITLES:
+                        found.append((0, _MEDIA_APPS[pname], title))
+                elif pname in _BROWSER_APPS and any(
+                    tag in title.lower() for tag in ("youtube", "spotify", "soundcloud", "music")
+                ):
+                    found.append((1, pname.replace(".exe", "").title(), title))
+
             win32gui.EnumWindows(_enum_cb, None)
+            if found:
+                found.sort(key=lambda x: x[0])
+                _, app_label, title = found[0]
+                clean_title = title.replace(" - VLC media player", "").strip()
+                sig = f"{app_label}:{clean_title}"
+                with self._lock:
+                    if self._last_signature is not None and sig != self._last_signature:
+                        self._pending_changed = True
+                    self._last_signature = sig
+                    self.now_playing = f"{clean_title} ({app_label})"
         except Exception:
-            return False, self.now_playing
+            pass
+        finally:
+            with self._lock:
+                self._polling = False
 
-        if not found:
-            return False, self.now_playing
-
-        found.sort(key=lambda x: x[0])
-        _, app_label, title = found[0]
-        clean_title = title.replace(" - VLC media player", "").strip()
-        sig = f"{app_label}:{clean_title}"
-
-        changed = self._last_signature is not None and sig != self._last_signature
-        self._last_signature = sig
-        self.now_playing = f"{clean_title} ({app_label})"
-        return changed, self.now_playing
+    def check_track_change(self, now_sec: float) -> tuple[bool, str | None]:
+        """Non-blocking track check: triggers background EnumWindows poll and returns cached result."""
+        with self._lock:
+            changed = self._pending_changed
+            self._pending_changed = False
+            label = self.now_playing
+            should_spawn = (not self._polling) and ((now_sec - self._last_poll) >= self.poll_interval)
+            if should_spawn:
+                self._last_poll = now_sec
+                self._polling = True
+        if should_spawn:
+            threading.Thread(target=self._poll_worker, daemon=True).start()
+        return changed, label
 
 
 def ensure_app_icon(icon_path: pathlib.Path) -> pathlib.Path:

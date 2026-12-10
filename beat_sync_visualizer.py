@@ -172,12 +172,14 @@ def main(argv: list[str] | None = None) -> int:
     last_active_audio_at = now
     last_frame_time = now
     last_stagnation_poll = now  # stagnation sampling (every 2s)
+    slow_preset_frames = 0
     target_dt = 1.0 / max(45, args.fps)
     running = True
     exit_code = 0
 
     try:
         while running:
+            frame_p0 = time.perf_counter()
             now = time.monotonic()
             frame_dt = now - last_frame_time
             last_frame_time = now
@@ -213,6 +215,7 @@ def main(argv: list[str] | None = None) -> int:
                 host.switch_to_standby(smooth=pending_swap_smooth, soft_duration=pending_swap_dur, radial_wipe=pending_radial)
                 pending_swap_gen = None
                 director.standby_entry = None
+                slow_preset_frames = 0
 
             for ev_type, arg1, arg2 in host.poll_events():
                 if ev_type == "quit":
@@ -372,6 +375,30 @@ def main(argv: list[str] | None = None) -> int:
             if state.musical_state == "BUILDUP" and state.is_beat and state.buildup_progress >= 0.30:
                 host.trigger_touch_ripple(int(host._draw_w * 0.5), int(host._draw_h * 0.5))
 
+            # Auto-evict any active preset whose GPU render time exceeds 11.5ms/frame (>0.3s)
+            if (
+                pending_swap_gen is None
+                and not director.locked
+                and director.current is not None
+                and (now - director._last_switch_time) >= 1.5
+                and state.musical_state != "SILENT"
+            ):
+                if host.active_work_ms() > 11.5:
+                    slow_preset_frames += 1
+                    if slow_preset_frames >= 18:
+                        brain.preset_fps_scores[director.current.path] = 24.0
+                        slow_preset_frames = 0
+                        c = director.force_next(now, smooth=True, reason="AUTO-LAG-EVICT")
+                        if c:
+                            pending_swap_gen = host.load_on_standby_and_swap_when_ready(
+                                root_dir / c.preset.path, c.preset_bytes
+                            )
+                            pending_swap_smooth = True
+                            pending_swap_dur = 0.7
+                            pending_radial = False
+                else:
+                    slow_preset_frames = max(0, slow_preset_frames - 1)
+
             decision = director.decide_transition(
                 musical_state=state.musical_state,
                 is_beat=state.is_beat,
@@ -444,9 +471,9 @@ def main(argv: list[str] | None = None) -> int:
                         keep_live=cfg.dual_mix_enabled,
                     )
 
-            # Live dual-deck blending amount when standby deck is warm & active
+            # Live dual-deck blending amount when standby deck is warm, active, and within GPU headroom
             dual_mix = 0.0
-            if cfg.dual_mix_enabled and host.is_standby_ready() and pending_swap_gen is None:
+            if cfg.dual_mix_enabled and host._dual_headroom_ok and host.is_standby_ready() and pending_swap_gen is None:
                 if state.musical_state in ("DROP", "PEAK"):
                     dual_mix = 0.42
                 elif state.musical_state == "BUILDUP":
@@ -476,19 +503,16 @@ def main(argv: list[str] | None = None) -> int:
                 brain_level=brain_level,
             )
             host.render_frame(mood=director.mood)
-
-            render_elapsed = time.monotonic() - now
-            if render_elapsed < 0.002:
-                time.sleep(max(0.0, min(0.010, target_dt - render_elapsed)))
+            host.pace_frame(frame_p0, target_dt)
 
             if (now - last_title_update) >= 0.45 and director.current is not None:
                 last_title_update = now
                 lock_tag = " [LOCKED]" if director.locked else ""
                 track_tag = f" | {now_playing}" if now_playing else ""
                 p = director.current
-                w_fps = host.active_worker_fps()
+                e_fps = host.effective_fps()
                 host.set_title(
-                    f"[{state.musical_state} | {state.bpm:.0f} BPM | {w_fps:.0f} FPS | AI:{brain_stage} | {director.mood.upper()}{lock_tag}] "
+                    f"[{state.musical_state} | {state.bpm:.0f} BPM | {e_fps:.0f} FPS | AI:{brain_stage} | {director.mood.upper()}{lock_tag}] "
                     f"{p.category}: {p.name} [{cur_arm.blend_mode}]{track_tag}"
                 )
 
@@ -499,11 +523,11 @@ def main(argv: list[str] | None = None) -> int:
                 beat_dot = "*" if state.is_beat else " "
                 sys.stdout.write(
                     f"\r[{state.musical_state:<7}] {state.bpm:5.1f} BPM {beat_dot} "
-                    f"[{meter}] fps={host.active_worker_fps():4.1f} drops_lrn={brain.drop_updates} "
+                    f"[{meter}] fps={host.effective_fps():4.1f} work={host.active_work_ms():4.1f}ms drops_lrn={brain.drop_updates} "
                 )
                 sys.stdout.flush()
     finally:
-        brain.save()
+        brain.save(sync=True)
         host.close()
         capture.stop()
         _log("\nSaved learned brain & exited cleanly.")

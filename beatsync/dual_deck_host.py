@@ -7,6 +7,7 @@ import multiprocessing as mp
 from multiprocessing import shared_memory
 import os
 import pathlib
+import time
 import numpy as np
 
 from beatsync.deck_worker import (
@@ -93,8 +94,8 @@ class DualDeckHost:
         if not self.ctx:
             raise RuntimeError("SDL_GL_CreateContext failed")
         self.sdl.SDL_GL_MakeCurrent(self.win, self.ctx)
-        if self.sdl.SDL_GL_SetSwapInterval(-1) != 0:
-            self.sdl.SDL_GL_SetSwapInterval(1)
+        if self.sdl.SDL_GL_SetSwapInterval(1) != 0:
+            self.sdl.SDL_GL_SetSwapInterval(-1)
         self.glew.glewInit()
 
         try:
@@ -117,9 +118,15 @@ class DualDeckHost:
         self._deck_expected_gen = [0, 0]
         self._last_seq = [-1, -1]
         self._standby_dual_live: bool = False
+        self._dual_headroom_ok: bool = True
+        self._frame_tick: int = 0
+        self._delivered_count: int = 0
+        self._delivered_win_t: float = time.perf_counter()
+        self._delivered_fps: float = float(fps)
 
-        # Shared memory + worker processes
+        # Shared memory + lockstep events + worker processes
         self._stop_ev = mp.Event()
+        self._tick_evs = [mp.Event(), mp.Event()]
         self._audio_shm = shared_memory.SharedMemory(create=True, size=AUDIO_SHM_BYTES)
         self._audio_hdr = np.ndarray((8,), dtype=np.int32, buffer=self._audio_shm.buf, offset=0)
         self._audio_pcm = np.ndarray(
@@ -165,6 +172,7 @@ class DualDeckHost:
                     self._audio_shm.name,
                     p_child,
                     self._stop_ev,
+                    self._tick_evs[idx],
                 ),
                 daemon=True,
             )
@@ -239,6 +247,7 @@ class DualDeckHost:
         gen = self._gen_counter
         self._deck_expected_gen[self._active_idx] = gen
         self._pipes[self._active_idx].send(("load", gen, preset_bytes, str(preset_path), True))
+        self._tick_evs[self._active_idx].set()
 
     def preload_standby_async(
         self,
@@ -251,9 +260,10 @@ class DualDeckHost:
         self._gen_counter += 1
         gen = self._gen_counter
         self._deck_expected_gen[standby] = gen
-        self._standby_dual_live = keep_live
+        self._standby_dual_live = bool(keep_live)
+        live_now = bool(keep_live) and self._dual_headroom_ok
         self._pipes[standby].send(("set_fps", 30))
-        self._pipes[standby].send(("load", gen, preset_bytes, str(preset_path), bool(keep_live)))
+        self._pipes[standby].send(("load", gen, preset_bytes, str(preset_path), live_now))
         return gen
 
     def is_standby_ready(self) -> bool:
@@ -266,21 +276,25 @@ class DualDeckHost:
         self._standby_dual_live = bool(live)
         try:
             self._pipes[standby].send(("set_fps", 30))
-            self._pipes[standby].send(("set_active", bool(live)))
+            self._pipes[standby].send(("set_active", bool(live) and self._dual_headroom_ok))
         except Exception:
             pass
 
     def switch_to_standby(self, smooth: bool, soft_duration: float = 1.0, radial_wipe: bool = False) -> bool:
         """Instant 0.0ms swap to pre-compiled standby deck."""
-        standby = 1 - self._active_idx
+        old_active = self._active_idx
+        standby = 1 - old_active
         if not self.is_standby_ready():
             return False
         if smooth and self.stage_vj.enabled:
             self.stage_vj.begin_crossfade(soft_duration, radial_wipe=radial_wipe)
+        # Immediately halt the outgoing deck so both decks never burn GPU simultaneously
+        self._pipes[old_active].send(("set_active", False))
         self._pipes[standby].send(("set_fps", 60))
         self._pipes[standby].send(("set_active", True))
         self._active_idx = standby
         self._last_seq[standby] = -1
+        self._tick_evs[standby].set()
         return True
 
     def load_on_standby_and_swap_when_ready(
@@ -289,10 +303,16 @@ class DualDeckHost:
         preset_bytes: bytes | None,
     ) -> int:
         """Trigger non-blocking compile on standby; display stays 60 FPS until ready."""
-        return self.preload_standby_async(preset_path, preset_bytes=preset_bytes, keep_live=True)
+        return self.preload_standby_async(preset_path, preset_bytes=preset_bytes, keep_live=False)
 
     def active_worker_fps(self) -> float:
         return float(self._hdrs[self._active_idx][3]) / 10.0
+
+    def active_work_ms(self) -> float:
+        return float(self._hdrs[self._active_idx][6]) / 1000.0
+
+    def effective_fps(self) -> float:
+        return self._delivered_fps
 
     def last_compile_ms(self) -> int:
         return int(self._hdrs[self._active_idx][4])
@@ -338,22 +358,65 @@ class DualDeckHost:
     def render_frame(self, mood: str = "psychedelic") -> None:
         act = self._active_idx
         stb = 1 - act
+        self._frame_tick += 1
 
         seq_a = int(self._hdrs[act][0])
         if seq_a != self._last_seq[act] and seq_a > 0:
             slot_a = int(self._hdrs[act][1]) & 1
             self.stage_vj.upload_deck_a(self._slots[act][slot_a])
             self._last_seq[act] = seq_a
+            self._delivered_count += 1
 
-        if self.is_standby_ready():
+        now_pf = time.perf_counter()
+        win_elapsed = now_pf - self._delivered_win_t
+        if win_elapsed >= 0.5:
+            self._delivered_fps = self._delivered_count / win_elapsed
+            self._delivered_count = 0
+            self._delivered_win_t = now_pf
+
+        # Adaptive GPU headroom gate: pause live Deck B if active preset exceeds 5.5ms/frame
+        work_ms = self.active_work_ms()
+        if work_ms > 5.5 and self._dual_headroom_ok:
+            self._dual_headroom_ok = False
+            if self._standby_dual_live:
+                try:
+                    self._pipes[stb].send(("set_active", False))
+                except Exception:
+                    pass
+        elif work_ms > 0.1 and work_ms < 4.0 and not self._dual_headroom_ok:
+            self._dual_headroom_ok = True
+            if self._standby_dual_live and self.is_standby_ready():
+                try:
+                    self._pipes[stb].send(("set_active", True))
+                except Exception:
+                    pass
+
+        standby_live = self._standby_dual_live and self._dual_headroom_ok and self.is_standby_ready()
+        if standby_live:
             seq_b = int(self._hdrs[stb][0])
             if seq_b != self._last_seq[stb] and seq_b > 0:
                 slot_b = int(self._hdrs[stb][1]) & 1
                 self.stage_vj.upload_deck_b(self._slots[stb][slot_b])
                 self._last_seq[stb] = seq_b
 
+        # Wake worker(s) BEFORE GPU composite + SwapWindow so next frame renders in parallel
+        self._tick_evs[act].set()
+        if standby_live and (self._frame_tick & 1) == 0:
+            self._tick_evs[stb].set()
+
         self.stage_vj.render(mood)
         self.sdl.SDL_GL_SwapWindow(self.win)
+
+    @staticmethod
+    def pace_frame(frame_start_perf: float, target_dt: float) -> None:
+        """High-precision QPC hybrid sleep + short yield pacer (never quantizes to 15.6ms ticks)."""
+        elapsed = time.perf_counter() - frame_start_perf
+        if elapsed >= target_dt:
+            return
+        while (time.perf_counter() - frame_start_perf) < (target_dt - 0.002):
+            time.sleep(0.001)
+        while (time.perf_counter() - frame_start_perf) < target_dt:
+            pass
 
     def poll_events(self) -> list[tuple[str, int, int]]:
         events: list[tuple[str, int, int]] = []

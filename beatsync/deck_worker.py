@@ -1,9 +1,10 @@
-"""Isolated OpenGL + libprojectM 4.x worker process with Async Dual-PBO readback.
+"""Isolated OpenGL + libprojectM 4.x worker process with Lockstep Async Dual-PBO readback.
 
 Each deck (Deck A / Deck B) runs in its own OS process with its own hidden
 OpenGL context and projectM instance, using two Pixel Buffer Objects (PBOs)
-for asynchronous GPU-to-RAM DMA transfer (~6.8 ms total per 960x540 frame)
-so display FPS stays locked and lagless even during shader compilation.
+for asynchronous GPU-to-RAM DMA transfer, lockstepped to Display VSync ticks
+so zero frames are dropped or beat out of phase, and shader compiles on Deck B
+never stall Display playback.
 """
 
 from __future__ import annotations
@@ -55,6 +56,7 @@ def run_deck_worker(
     audio_shm_name: str,
     cmd_conn,
     stop_event,
+    tick_event=None,
 ) -> None:
     """Entry point for an isolated Deck worker process."""
     root_dir = pathlib.Path(root_dir_str).resolve()
@@ -147,7 +149,6 @@ def run_deck_worker(
     sdl.SDL_GL_SetSwapInterval(0)
     glew.glewInit()
 
-    # Bind OpenGL PBO functions for asynchronous DMA readback
     def _proc(name: bytes, res, *args):
         addr = sdl.SDL_GL_GetProcAddress(name)
         return ctypes.WINFUNCTYPE(res, *args)(addr) if addr else None
@@ -193,7 +194,6 @@ def run_deck_worker(
         winmm = None
 
     active = False
-    warmup_left = 0
     current_gen = 0
     compile_ms = 0
     last_audio_seq = -1
@@ -201,7 +201,26 @@ def run_deck_worker(
     pbo_primed = False
     target_dt = 1.0 / max(30, min(60, fps))
     fps_ema = float(fps)
+    work_us_ema = 4000.0
     header[5] = 1  # alive
+
+    def _feed_audio() -> None:
+        nonlocal last_audio_seq
+        a_seq = int(audio_hdr[0])
+        if a_seq == last_audio_seq:
+            return
+        last_audio_seq = a_seq
+        n_frames = min(AUDIO_MAX_FRAMES, max(0, int(audio_hdr[1])))
+        if n_frames <= 0:
+            return
+        # Pass raw pointer slices into contiguous float32 stereo PCM without copying
+        base_ptr = audio_pcm.ctypes.data
+        offset = 0
+        while offset < n_frames:
+            n = min(max_pcm, n_frames - offset)
+            ptr = ctypes.cast(base_ptr + offset * 8, ctypes.POINTER(ctypes.c_float))
+            pm.projectm_pcm_add_float(inst, ptr, n, 2)
+            offset += n
 
     try:
         while not stop_event.is_set():
@@ -227,32 +246,52 @@ def run_deck_worker(
                         loaded = bool(pm.projectm_load_preset_data(inst, p_bytes, False))
                     if not loaded and p_path:
                         pm.projectm_load_preset_file(inst, str(p_path).encode("utf-8"), False)
+                    _feed_audio()
                     pm.projectm_opengl_render_frame(inst)
                     gl.glFinish()
                     compile_ms = int((time.perf_counter() - t0) * 1000.0)
+
+                    # Immediately prime PBO and publish frame 0 into shared memory so swaps are instant
+                    write_slot = 1 - int(header[1])
+                    if use_pbo:
+                        glBindBuffer(_GL_PIXEL_PACK_BUFFER, pbos[0])
+                        gl.glReadPixels(0, 0, width, height, _GL_RGBA, _GL_UNSIGNED_BYTE, 0)
+                        pm.projectm_opengl_render_frame(inst)
+                        glBindBuffer(_GL_PIXEL_PACK_BUFFER, pbos[1])
+                        gl.glReadPixels(0, 0, width, height, _GL_RGBA, _GL_UNSIGNED_BYTE, 0)
+                        glBindBuffer(_GL_PIXEL_PACK_BUFFER, pbos[0])
+                        ptr = glMapBuffer(_GL_PIXEL_PACK_BUFFER, _GL_READ_ONLY)
+                        if ptr:
+                            ctypes.memmove(slots[write_slot].ctypes.data, ptr, nbytes)
+                            glUnmapBuffer(_GL_PIXEL_PACK_BUFFER)
+                        glBindBuffer(_GL_PIXEL_PACK_BUFFER, 0)
+                        pbo_idx = 0
+                        pbo_primed = True
+                    else:
+                        gl.glReadPixels(
+                            0, 0, width, height, _GL_RGBA, _GL_UNSIGNED_BYTE, slots[write_slot].ctypes.data_as(ctypes.c_void_p)
+                        )
+
                     current_gen = int(gen)
                     active = bool(make_active)
-                    warmup_left = 3
-                    pbo_primed = False
+                    header[4] = compile_ms
+                    header[1] = write_slot
+                    header[0] += 1
+                    header[2] = current_gen
 
-            a_seq = int(audio_hdr[0])
-            if a_seq != last_audio_seq:
-                last_audio_seq = a_seq
-                n_frames = min(AUDIO_MAX_FRAMES, max(0, int(audio_hdr[1])))
-                if n_frames > 0:
-                    chunk = np.ascontiguousarray(audio_pcm[:n_frames], dtype=np.float32)
-                    offset = 0
-                    while offset < n_frames:
-                        n = min(max_pcm, n_frames - offset)
-                        sub = np.ascontiguousarray(chunk[offset : offset + n], dtype=np.float32)
-                        pm.projectm_pcm_add_float(inst, sub.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n, 2)
-                        offset += n
-
-            if not active and warmup_left <= 0:
-                time.sleep(0.010)
+            if not active:
+                time.sleep(0.008)
                 continue
 
+            if tick_event is not None:
+                if not tick_event.wait(timeout=0.025):
+                    continue
+                tick_event.clear()
+                if cmd_conn.poll():
+                    continue
+
             t_start = time.perf_counter()
+            _feed_audio()
             pm.projectm_opengl_render_frame(inst)
 
             write_slot = 1 - int(header[1])
@@ -284,18 +323,18 @@ def run_deck_worker(
                 header[1] = write_slot
                 header[0] += 1
 
-            if warmup_left > 0:
-                warmup_left -= 1
-
             dt = time.perf_counter() - t_start
-            if dt > 0.0005:
-                inst_fps = min(140.0, 1.0 / dt)
+            if dt > 0.0002:
+                inst_fps = min(200.0, 1.0 / dt)
                 fps_ema = 0.85 * fps_ema + 0.15 * inst_fps
+                work_us_ema = 0.85 * work_us_ema + 0.15 * (dt * 1_000_000.0)
                 header[3] = int(fps_ema * 10.0)
+                header[6] = int(work_us_ema)
 
-            sleep_s = target_dt - dt
-            if sleep_s > 0.0015:
-                time.sleep(sleep_s)
+            if tick_event is None:
+                sleep_s = target_dt - dt
+                if sleep_s > 0.0015:
+                    time.sleep(sleep_s)
     finally:
         header[5] = 0
         if use_pbo and glDeleteBuffers:

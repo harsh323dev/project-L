@@ -225,7 +225,7 @@ class PresetDirector:
         self._recent_pairs: collections.deque[str] = (
             brain.recent_pairs if brain is not None else collections.deque(maxlen=1500)
         )
-        self._recent_subcats: collections.deque[str] = collections.deque(maxlen=4)
+        self._recent_subcats: collections.deque[str] = collections.deque(maxlen=20)
         self._history: list[PresetEntry] = []
         self._history_idx: int = -1
         self._preset_cache: dict[str, tuple[float, bytes]] = {}
@@ -391,7 +391,7 @@ class PresetDirector:
         if musical_state not in ("SILENT", "BUILDUP"):
             max_dwell = self._adaptive_max_dwell(bpm, energy_level)
             # Minimum beat count is shorter (28) so loopy presets can't survive on a bare timer
-            long_beats = max(28, self.min_phrase_beats * 2)
+            long_beats = max(16, self.min_phrase_beats)
             beat_ready = (is_beat and self._beats_since_switch >= long_beats) or (
                 near_next_beat and self._beats_since_switch >= long_beats - 1
             )
@@ -439,19 +439,17 @@ class PresetDirector:
         return preset, fused_bytes, accent_name
 
     def _adaptive_max_dwell(self, bpm: float, energy_level: float) -> float:
-        """Compute maximum dwell time (seconds) for the current preset.
-        Factors: BPM (fast music â†’ shorter stays), energy (high energy â†’ shorter),
-        and per-preset visual stagnation / loop penalty from the brain's learned memory."""
-        # Base: 28s at peak energy, 42s at chill; fast tracks shrink it further
-        base = 42.0 - 14.0 * float(min(1.0, max(0.0, energy_level)))
-        bpm_factor = max(0.55, 1.0 - (max(0.0, bpm - 110.0) / 180.0))
+        # Hard ceiling: 20s. Nothing stays on screen longer than that.
+        # Base: 14s at peak energy, 20s at chill; fast BPM shrinks it further.
+        base = 20.0 - 6.0 * float(min(1.0, max(0.0, energy_level)))
+        bpm_factor = max(0.60, 1.0 - (max(0.0, bpm - 110.0) / 200.0))
         base = base * bpm_factor
-        # Loop/stagnation penalty: loopy presets get a much shorter max dwell
         loop_mult = 1.0
         if self.brain is not None and self.current is not None:
             loop_mult = self.brain.preset_loop_penalty(self.current.path)
-        # Clamp: 10s minimum so even loopy presets get one fair phrase; 42s hard cap
-        return float(max(10.0, min(42.0, base * loop_mult)))
+        # 8s minimum so transitions are snappy; 20s hard ceiling.
+        return float(max(8.0, min(20.0, base * loop_mult)))
+
 
     def _mood_tiers(self, state: str) -> list[str]:
         if self.mood == "party":
@@ -513,7 +511,7 @@ class PresetDirector:
         return self._pick_from_pool(pool, prefer_reactive=prefer_reactive, tempo_band=tempo_band)
 
     def _inspect_speed_and_bytes(self, entry: PresetEntry) -> tuple[float, bytes | None]:
-        """Score preset shader compile speed and cache its raw .milk bytes in RAM."""
+        """Score preset shader compile/render speed and cache its raw .milk bytes in RAM."""
         cached = self._preset_cache.get(entry.path)
         if cached is not None:
             return cached
@@ -524,17 +522,18 @@ class PresetDirector:
             txt = raw.decode("utf-8", errors="ignore")
             is_ps34 = ("PSVERSION=3" in txt) or ("PSVERSION=4" in txt)
             sh_lines = sum(1 for ln in txt.splitlines() if ln.startswith(("warp_", "comp_")))
-            if sh_lines == 0 and not is_ps34:
-                speed = 6.0
-            elif not is_ps34 and sh_lines <= 28:
-                speed = 4.0
-            elif not is_ps34 and sh_lines <= 45:
-                speed = 1.5
-            elif is_ps34 and sh_lines <= 35:
-                speed = 0.35
+            has_heavy_shader = ("GetBlur3" in txt and sh_lines > 16) or ("while" in txt) or ("for(" in txt) or ("for (" in txt)
+            if sh_lines == 0 and not is_ps34 and not has_heavy_shader:
+                speed = 8.0
+            elif not is_ps34 and not has_heavy_shader and sh_lines <= 28:
+                speed = 4.5
+            elif not is_ps34 and not has_heavy_shader and sh_lines <= 40:
+                speed = 1.6
+            elif is_ps34 and sh_lines <= 35 and not has_heavy_shader:
+                speed = 0.20
             else:
-                speed = 0.04
-            if len(self._preset_cache) >= 512:
+                speed = 0.02
+            if len(self._preset_cache) >= 768:
                 self._preset_cache.pop(next(iter(self._preset_cache)))
             self._preset_cache[entry.path] = (speed, raw)
             return speed, raw
@@ -563,17 +562,33 @@ class PresetDirector:
         if not fresh:
             fresh = pool
 
-        sample = fresh if len(fresh) <= 24 else random.sample(fresh, 24)
-        weights = []
+        sample = fresh if len(fresh) <= 64 else random.sample(fresh, 64)
+
+        # Strictly prefer fast-GPU presets (no PSVERSION=3/4 or known <44 FPS lag bombs) when available
+        fast_candidates = []
         for e in sample:
-            speed, _ = self._inspect_speed_and_bytes(e)
+            spd, _ = self._inspect_speed_and_bytes(e)
+            fps_mult = self.brain.preset_speed_bonus(e.path) if self.brain is not None else 1.0
+            if spd >= 1.5 and fps_mult >= 0.50:
+                fast_candidates.append((e, spd, fps_mult))
+
+        if len(fast_candidates) >= 3:
+            chosen_pool = fast_candidates
+        else:
+            chosen_pool = [
+                (e, self._inspect_speed_and_bytes(e)[0], self.brain.preset_speed_bonus(e.path) if self.brain is not None else 1.0)
+                for e in sample
+            ]
+
+        weights = []
+        entries = []
+        for e, speed, fps_mult in chosen_pool:
             base = (e.rating / 5.0) + (1.5 * e.reactivity if prefer_reactive else 0.5 * (1.0 - e.reactivity))
             t_mult = self._tempo_match_mult(e, tempo_band)
-            fps_mult = self.brain.preset_speed_bonus(e.path) if self.brain is not None else 1.0
-            # Down-weight visually loopy/static presets in selection too (not only dwell)
             loop_mult = self.brain.preset_loop_penalty(e.path) if self.brain is not None else 1.0
+            entries.append(e)
             weights.append(max(0.05, base * speed * t_mult * fps_mult * loop_mult))
-        return random.choices(sample, weights=weights, k=1)[0]
+        return random.choices(entries, weights=weights, k=1)[0]
 
     def _build_fused_bytes(
         self,

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import json
 import pathlib
 import random
+import threading
 import numpy as np
 
 from beatsync.stage_vj import BLEND_MODES
@@ -92,6 +93,8 @@ class SelfLearningVJBrain:
         self._pending_drops: list[PendingDropCheck] = []
         self._recent_peak_feats: collections.deque[tuple[float, np.ndarray, float]] = collections.deque(maxlen=40)
         self._missed_drop_cooldown_until: float = 0.0
+        self._save_lock = threading.Lock()
+        self._save_in_flight: bool = False
 
         self._load()
 
@@ -117,8 +120,9 @@ class SelfLearningVJBrain:
         if self.memory_path.exists():
             try:
                 mem = json.loads(self.memory_path.read_text(encoding="utf-8"))
-                self.recent_paths.extend(mem.get("recent_paths", [])[-1500:])
-                self.recent_pairs.extend(mem.get("recent_pairs", [])[-1500:])
+                # NOTE: recent_paths / recent_pairs are intentionally NOT restored across sessions.
+                # Each session starts with a completely fresh playlist so no preset can be "stuck"
+                # from a previous run. Only quality signals (fps_scores, loop_scores) persist.
                 self.preset_fps_scores = {
                     str(k): float(v) for k, v in mem.get("preset_fps_scores", {}).items()
                 }
@@ -132,7 +136,8 @@ class SelfLearningVJBrain:
             except Exception:
                 pass
 
-    def save(self) -> None:
+    def save(self, sync: bool = False) -> None:
+        """Persist brain weights & memory (background thread by default to prevent frame drops)."""
         try:
             keys = sorted(self.arm_weights.keys())
             if keys:
@@ -145,32 +150,46 @@ class SelfLearningVJBrain:
                 ws = np.zeros((0, _CTX_DIM), dtype=np.float32)
                 stats = np.zeros((0, 2), dtype=np.float32)
 
-            np.savez(
-                self.brain_path,
-                drop_w=self.drop_w,
-                drop_b=np.array(self.drop_b, dtype=np.float32),
-                arm_keys=np.array(keys),
-                arm_w=ws,
-                arm_stats=stats,
-            )
-            self.memory_path.write_text(
-                json.dumps(
-                    {
-                        "recent_paths": list(self.recent_paths),
-                        "recent_pairs": list(self.recent_pairs),
-                        "preset_fps_scores": self.preset_fps_scores,
-                        "preset_loop_scores": self.preset_loop_scores,
-                        "drop_updates": self.drop_updates,
-                        "mix_updates": self.mix_updates,
-                        "songs_seen": self.songs_seen,
-                        "avg_synergy": round(self.avg_synergy, 4),
-                    },
-                    separators=(",", ":"),
-                ),
-                encoding="utf-8",
+            drop_w_c = self.drop_w.copy()
+            drop_b_c = float(self.drop_b)
+            mem_json = json.dumps(
+                {
+                    "recent_paths": list(self.recent_paths),
+                    "recent_pairs": list(self.recent_pairs),
+                    "preset_fps_scores": dict(self.preset_fps_scores),
+                    "preset_loop_scores": dict(self.preset_loop_scores),
+                    "drop_updates": self.drop_updates,
+                    "mix_updates": self.mix_updates,
+                    "songs_seen": self.songs_seen,
+                    "avg_synergy": round(self.avg_synergy, 4),
+                },
+                separators=(",", ":"),
             )
         except Exception:
-            pass
+            return
+
+        def _flush() -> None:
+            try:
+                with self._save_lock:
+                    np.savez(
+                        self.brain_path,
+                        drop_w=drop_w_c,
+                        drop_b=np.array(drop_b_c, dtype=np.float32),
+                        arm_keys=np.array(keys),
+                        arm_w=ws,
+                        arm_stats=stats,
+                    )
+                    self.memory_path.write_text(mem_json, encoding="utf-8")
+            except Exception:
+                pass
+            finally:
+                self._save_in_flight = False
+
+        if sync:
+            _flush()
+        elif not self._save_in_flight:
+            self._save_in_flight = True
+            threading.Thread(target=_flush, daemon=True).start()
 
     @staticmethod
     def build_context(bpm: float, tempo_band: str, energy_level: float, sub_bass: float, high: float, state: str) -> np.ndarray:
