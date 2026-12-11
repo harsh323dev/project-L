@@ -77,8 +77,8 @@ class SelfLearningVJBrain:
         self.arm_rewards: dict[str, float] = {}
 
         # Long-term non-repeat & preset speed memory (persisted across days)
-        self.recent_paths: collections.deque[str] = collections.deque(maxlen=1500)
-        self.recent_pairs: collections.deque[str] = collections.deque(maxlen=1500)
+        self.recent_paths: collections.deque[str] = collections.deque(maxlen=4000)
+        self.recent_pairs: collections.deque[str] = collections.deque(maxlen=4000)
         self.preset_fps_scores: dict[str, float] = {}
         # Visual stagnation / loop-pattern memory: EMA of frame-diff stagnation score (0=still, 1=lively)
         self.preset_loop_scores: dict[str, float] = {}

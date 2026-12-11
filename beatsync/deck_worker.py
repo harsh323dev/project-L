@@ -251,11 +251,20 @@ def run_deck_worker(
                     gl.glFinish()
                     compile_ms = int((time.perf_counter() - t0) * 1000.0)
 
-                    # Immediately prime PBO and publish frame 0 into shared memory so swaps are instant
-                    write_slot = 1 - int(header[1])
+                    # Measure single-frame GPU render time (1 glFinish, no extra sync stall)
+                    tr0 = time.perf_counter()
+                    pm.projectm_opengl_render_frame(inst)
                     if use_pbo:
                         glBindBuffer(_GL_PIXEL_PACK_BUFFER, pbos[0])
                         gl.glReadPixels(0, 0, width, height, _GL_RGBA, _GL_UNSIGNED_BYTE, 0)
+                    gl.glFinish()
+                    shader_us = int((time.perf_counter() - tr0) * 1_000_000.0)
+                    header[7] = shader_us
+                    header[6] = shader_us
+                    header[3] = int(min(200.0, 1_000_000.0 / max(200, shader_us)) * 10.0)
+
+                    write_slot = 1 - int(header[1])
+                    if use_pbo:
                         pm.projectm_opengl_render_frame(inst)
                         glBindBuffer(_GL_PIXEL_PACK_BUFFER, pbos[1])
                         gl.glReadPixels(0, 0, width, height, _GL_RGBA, _GL_UNSIGNED_BYTE, 0)
@@ -272,8 +281,10 @@ def run_deck_worker(
                             0, 0, width, height, _GL_RGBA, _GL_UNSIGNED_BYTE, slots[write_slot].ctypes.data_as(ctypes.c_void_p)
                         )
 
+                    fps_ema = min(200.0, 1_000_000.0 / max(200, shader_us))
+                    work_us_ema = float(shader_us)
                     current_gen = int(gen)
-                    active = bool(make_active)
+                    active = bool(make_active) and (shader_us <= 14000 or current_gen <= 1)
                     header[4] = compile_ms
                     header[1] = write_slot
                     header[0] += 1

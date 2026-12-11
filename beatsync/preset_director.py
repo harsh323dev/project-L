@@ -8,6 +8,7 @@ import json
 import pathlib
 import random
 import re
+import threading
 
 from beatsync.preset_blender import fuse_milk_presets
 
@@ -220,15 +221,19 @@ class PresetDirector:
                 self._accent_pool.append(entry)
 
         self._recent_paths: collections.deque[str] = (
-            brain.recent_paths if brain is not None else collections.deque(maxlen=1500)
+            brain.recent_paths if brain is not None else collections.deque(maxlen=4000)
         )
         self._recent_pairs: collections.deque[str] = (
-            brain.recent_pairs if brain is not None else collections.deque(maxlen=1500)
+            brain.recent_pairs if brain is not None else collections.deque(maxlen=4000)
         )
-        self._recent_subcats: collections.deque[str] = collections.deque(maxlen=20)
+        self._recent_cats: collections.deque[str] = collections.deque(maxlen=3)
+        self._recent_subcats: collections.deque[str] = collections.deque(maxlen=24)
         self._history: list[PresetEntry] = []
         self._history_idx: int = -1
         self._preset_cache: dict[str, tuple[float, bytes]] = {}
+        self._bg_lock = threading.Lock()
+        self._bg_preparing: bool = False
+        self._bg_ready: tuple[PresetEntry, bytes | None, str, str] | None = None
 
         self.current: PresetEntry | None = None
         self.standby_entry: PresetEntry | None = None
@@ -255,6 +260,12 @@ class PresetDirector:
     def pick_initial(self, now_sec: float) -> TransitionCommand | None:
         if not self.catalog:
             return None
+        # Ensure Frame 0 launches cleanly with a guaranteed fast preset before Deck B gate runs
+        for _ in range(8):
+            preset = self._select_candidate(["groove", "high"], prefer_reactive=True)
+            _, raw = self._inspect_speed_and_bytes(preset)
+            if raw is not None and b"PSVERSION=3" not in raw and b"PSVERSION=4" not in raw:
+                return self._record_switch(preset, smooth=False, soft_duration=1.5, reason="START", now_sec=now_sec)
         preset = self._select_candidate(["groove", "high"], prefer_reactive=True)
         return self._record_switch(preset, smooth=False, soft_duration=1.5, reason="START", now_sec=now_sec)
 
@@ -297,8 +308,9 @@ class PresetDirector:
         is_tempo_cross: bool = False,
         tempo_band: str = "mid",
         energy_level: float = 0.5,
+        beat_phase: float = 0.0,
     ) -> TransitionCommand | None:
-        """Section-locked VJ director with tempo-band matching, fusion, and preloaded standby."""
+        """Section-locked VJ director synced to exact musical downbeats and tempo."""
         if not self.catalog or self.locked:
             return None
 
@@ -308,20 +320,21 @@ class PresetDirector:
 
         elapsed = now_sec - self._last_switch_time
         beat_sec = 60.0 / max(bpm, 48.0)
-        near_next_beat = (now_sec - self._last_beat_time) >= max(0.15, beat_sec - 0.085)
+        on_beat = is_beat or (beat_phase <= 0.08) or (beat_phase >= 0.92)
+        near_next_beat = on_beat or ((now_sec - self._last_beat_time) >= max(0.15, beat_sec - 0.085))
 
         # 1. BEAT DROP -> Instant zero-lag Hard Cut using preloaded standby if ready!
-        if is_drop and (now_sec - self._last_hard_cut_time) >= 4.0 and elapsed >= 0.4:
+        if is_drop and (now_sec - self._last_hard_cut_time) >= 2.2 and elapsed >= 0.4:
             self._last_hard_cut_time = now_sec
             smooth_drop = not self.hard_cuts_enabled
-            if self.standby_entry is not None and self.standby_for_state == "DROP":
+            if self.standby_entry is not None:
                 preset = self.standby_entry
                 acc = self.standby_accent
                 self.standby_entry = None
                 return self._record_switch(
                     preset,
                     smooth=smooth_drop,
-                    soft_duration=0.35 if smooth_drop else 0.15,
+                    soft_duration=0.30 if smooth_drop else 0.12,
                     reason="DROP",
                     now_sec=now_sec,
                     bpm=bpm,
@@ -334,7 +347,7 @@ class PresetDirector:
             return self._record_switch(
                 preset,
                 smooth=smooth_drop,
-                soft_duration=0.35 if smooth_drop else 0.15,
+                soft_duration=0.30 if smooth_drop else 0.12,
                 reason="DROP",
                 now_sec=now_sec,
                 bpm=bpm,
@@ -343,9 +356,18 @@ class PresetDirector:
             )
 
         # 2. NEW SONG OR TEMPO-BAND CROSSING -> Switch to tempo-matched hybrid preset
-        if (is_song_change and elapsed >= 1.5) or (is_tempo_cross and elapsed >= 4.0):
+        if (is_song_change and elapsed >= 1.5) or (is_tempo_cross and elapsed >= 3.5):
             reason = "TEMPO-CROSS" if (is_tempo_cross and not is_song_change) else "NEW-SONG"
             state_key = musical_state if musical_state in ("DROP", "PEAK", "GROOVE", "CHILL") else "GROOVE"
+            if self.standby_entry is not None:
+                preset = self.standby_entry
+                acc = self.standby_accent
+                self.standby_entry = None
+                return self._record_switch(
+                    preset, smooth=True, soft_duration=0.85, reason=reason, now_sec=now_sec,
+                    bpm=bpm, tempo_band=tempo_band, energy_level=energy_level,
+                    from_standby=True, pre_accent=acc,
+                )
             preset = self._select_candidate(
                 self._mood_tiers(state_key),
                 prefer_reactive=(state_key != "CHILL"),
@@ -353,24 +375,24 @@ class PresetDirector:
                 tempo_band=tempo_band,
             )
             return self._record_switch(
-                preset, smooth=True, soft_duration=1.1, reason=reason, now_sec=now_sec,
+                preset, smooth=True, soft_duration=0.85, reason=reason, now_sec=now_sec,
                 bpm=bpm, tempo_band=tempo_band, energy_level=energy_level,
             )
 
         # 3. BREAKDOWN -> Smooth GPU morph to slow/hypnotic hybrid
-        if is_breakdown and elapsed >= 8.0:
+        if is_breakdown and elapsed >= 6.0:
             preset = self._select_candidate(self._mood_tiers("CHILL"), prefer_reactive=False, state="CHILL", tempo_band="slow")
             return self._record_switch(
-                preset, smooth=True, soft_duration=2.4, reason="BREAKDOWN", now_sec=now_sec,
+                preset, smooth=True, soft_duration=1.8, reason="BREAKDOWN", now_sec=now_sec,
                 bpm=bpm, tempo_band="slow", energy_level=energy_level,
             )
 
         # 4. SUSTAINED BUILDUP -> Morph into rising tunnel/warp once tension has built
         if (
             musical_state == "BUILDUP"
-            and buildup_progress >= 0.40
+            and buildup_progress >= 0.35
             and not self._buildup_triggered_for_phrase
-            and elapsed >= 10.0
+            and elapsed >= 5.0
             and self._buildup_pool
             and self.mood != "chill"
         ):
@@ -379,7 +401,7 @@ class PresetDirector:
             return self._record_switch(
                 preset,
                 smooth=True,
-                soft_duration=float(min(1.6, max(0.7, beat_sec * 2.0))),
+                soft_duration=float(min(1.2, max(0.5, beat_sec * 1.5))),
                 reason="BUILDUP",
                 now_sec=now_sec,
                 bpm=bpm,
@@ -387,17 +409,36 @@ class PresetDirector:
                 energy_level=energy_level,
             )
 
-        # 5. LONG-SECTION EVOLUTION â€” adaptive dwell window driven by BPM, energy & loop-stagnation
+        # 5. BEAT-LOCKED BAR EVOLUTION - switches strictly ON musical beats/downbeats at 8/12/16 bars!
         if musical_state not in ("SILENT", "BUILDUP"):
-            max_dwell = self._adaptive_max_dwell(bpm, energy_level)
-            # Minimum beat count is shorter (28) so loopy presets can't survive on a bare timer
-            long_beats = max(16, self.min_phrase_beats)
-            beat_ready = (is_beat and self._beats_since_switch >= long_beats) or (
-                near_next_beat and self._beats_since_switch >= long_beats - 1
+            max_dwell = self._adaptive_max_dwell(bpm, energy_level, musical_state)
+            target_beats = 8 if musical_state in ("DROP", "PEAK") else (16 if musical_state == "CHILL" else 12)
+            beat_ready = near_next_beat and self._beats_since_switch >= target_beats
+            punch_cut = (
+                musical_state in ("DROP", "PEAK")
+                and on_beat
+                and beat_strength >= 1.55
+                and self._beats_since_switch >= 8
+                and elapsed >= 4.0
+                and self.standby_entry is not None
             )
-            # Hard outer cap: never stay past max_dwell seconds regardless of beat count
-            if (beat_ready and elapsed >= max_dwell * 0.60) or elapsed >= max_dwell:
+            # Only force wall-clock fallback on beatless ambient pads (well after max_dwell + 5s)
+            ambient_fallback = (now_sec - self._last_beat_time) >= 4.0 and elapsed >= (max_dwell + 4.0)
+            beat_cap_hit = near_next_beat and elapsed >= max_dwell
+            if punch_cut or (beat_ready and elapsed >= max_dwell * 0.55) or beat_cap_hit or ambient_fallback:
                 state_key = musical_state if musical_state in ("DROP", "PEAK", "GROOVE", "CHILL") else "GROOVE"
+                smooth_cut = not (punch_cut and self.hard_cuts_enabled)
+                morph_dur = 0.20 if not smooth_cut else float(min(1.5, max(0.45, beat_sec * 1.5)))
+                if self.standby_entry is not None:
+                    preset = self.standby_entry
+                    acc = self.standby_accent
+                    self.standby_entry = None
+                    return self._record_switch(
+                        preset, smooth=smooth_cut, soft_duration=morph_dur,
+                        reason=("BEAT-SURGE" if punch_cut else "PHRASE-EVOLVE"),
+                        now_sec=now_sec, bpm=bpm, tempo_band=tempo_band,
+                        energy_level=energy_level, from_standby=True, pre_accent=acc,
+                    )
                 preset = self._select_candidate(
                     self._mood_tiers(state_key),
                     prefer_reactive=(state_key != "CHILL"),
@@ -405,11 +446,61 @@ class PresetDirector:
                     tempo_band=tempo_band,
                 )
                 return self._record_switch(
-                    preset, smooth=True, soft_duration=2.2, reason="PHRASE-EVOLVE", now_sec=now_sec,
-                    bpm=bpm, tempo_band=tempo_band, energy_level=energy_level,
+                    preset, smooth=smooth_cut, soft_duration=morph_dur, reason="PHRASE-EVOLVE",
+                    now_sec=now_sec, bpm=bpm, tempo_band=tempo_band, energy_level=energy_level,
                 )
 
         return None
+
+    def start_bg_prepare(
+        self,
+        bpm: float,
+        tempo_band: str,
+        energy_level: float,
+        state: str = "DROP",
+        prefer_accent_cat: str = "",
+        ollama_recipe: dict | None = None,
+    ) -> None:
+        """Select + 3-way fuse the next standby preset in a background thread (0.0ms on Display thread)."""
+        with self._bg_lock:
+            if self._bg_preparing or self._bg_ready is not None:
+                return
+            self._bg_preparing = True
+
+        def _worker() -> None:
+            try:
+                res = self.prepare_standby_fusion(
+                    bpm=bpm,
+                    tempo_band=tempo_band,
+                    energy_level=energy_level,
+                    prefer_accent_cat=prefer_accent_cat,
+                    ollama_recipe=ollama_recipe,
+                    state=state,
+                    record_standby=False,
+                )
+                with self._bg_lock:
+                    if res is not None:
+                        self._bg_ready = (res[0], res[1], res[2], tempo_band)
+            except Exception:
+                pass
+            finally:
+                with self._bg_lock:
+                    self._bg_preparing = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def take_bg_prepared(self) -> tuple[PresetEntry, bytes | None, str, str] | None:
+        """Consume a background-fused standby preset and latch it cleanly for swap."""
+        with self._bg_lock:
+            item = self._bg_ready
+            self._bg_ready = None
+        if item is not None:
+            preset, fused_bytes, accent_name, tempo_band = item
+            self.standby_entry = preset
+            self.standby_accent = accent_name
+            self.standby_for_state = "READY"
+            self.standby_tempo_band = tempo_band
+        return item
 
     def prepare_standby_fusion(
         self,
@@ -418,37 +509,44 @@ class PresetDirector:
         energy_level: float,
         prefer_accent_cat: str = "",
         ollama_recipe: dict | None = None,
+        state: str = "DROP",
+        record_standby: bool = True,
     ) -> tuple[PresetEntry, bytes | None, str] | None:
-        """Select and 3-way fuse an upcoming DROP preset in RAM so standby deck can pre-compile it."""
+        """Select and 3-way fuse an upcoming preset in RAM so standby deck can pre-compile it."""
         if not self.catalog:
             return None
+        state_key = state if state in ("DROP", "PEAK", "GROOVE", "CHILL") else "DROP"
         preset = self._select_candidate(
-            self._mood_tiers("DROP"),
-            prefer_reactive=True,
-            state="DROP",
+            self._mood_tiers(state_key),
+            prefer_reactive=(state_key != "CHILL"),
+            state=state_key,
             tempo_band=tempo_band,
             ollama_recipe=ollama_recipe,
         )
         fused_bytes, accent_name = self._build_fused_bytes(
             preset, bpm, energy_level, prefer_accent_cat=prefer_accent_cat
         )
-        self.standby_entry = preset
-        self.standby_accent = accent_name
-        self.standby_for_state = "DROP"
-        self.standby_tempo_band = tempo_band
+        if record_standby:
+            self.standby_entry = preset
+            self.standby_accent = accent_name
+            self.standby_for_state = state_key
+            self.standby_tempo_band = tempo_band
         return preset, fused_bytes, accent_name
 
-    def _adaptive_max_dwell(self, bpm: float, energy_level: float) -> float:
-        # Hard ceiling: 20s. Nothing stays on screen longer than that.
-        # Base: 14s at peak energy, 20s at chill; fast BPM shrinks it further.
-        base = 20.0 - 6.0 * float(min(1.0, max(0.0, energy_level)))
-        bpm_factor = max(0.60, 1.0 - (max(0.0, bpm - 110.0) / 200.0))
+    def _adaptive_max_dwell(self, bpm: float, energy_level: float, musical_state: str = "GROOVE") -> float:
+        """Rapid, beat-synced dwell window (3.5s..13.5s max so visuals constantly evolve)."""
+        if musical_state in ("DROP", "PEAK"):
+            base = 7.5 - 2.0 * float(min(1.0, max(0.0, energy_level)))
+        elif musical_state == "CHILL":
+            base = 13.0
+        else:
+            base = 10.5 - 2.5 * float(min(1.0, max(0.0, energy_level)))
+        bpm_factor = max(0.70, 1.0 - (max(0.0, bpm - 115.0) / 240.0))
         base = base * bpm_factor
         loop_mult = 1.0
         if self.brain is not None and self.current is not None:
-            loop_mult = self.brain.preset_loop_penalty(self.current.path)
-        # 8s minimum so transitions are snappy; 20s hard ceiling.
-        return float(max(8.0, min(20.0, base * loop_mult)))
+            loop_mult = max(0.45, self.brain.preset_loop_penalty(self.current.path))
+        return float(max(3.5, min(13.5, base * loop_mult)))
 
 
     def _mood_tiers(self, state: str) -> list[str]:
@@ -474,14 +572,18 @@ class PresetDirector:
         }[state]
 
     def _mood_filter(self, entry: PresetEntry, state: str = "GROOVE") -> bool:
+        cat_l = entry.category.lower()
+        if "transition" in cat_l:
+            return False
         if self.mood == "psychedelic":
-            if state in ("DROP", "PEAK"):
-                return entry.category.lower() in ("fractal", "hypnotic", "reaction", "geometric", "supernova", "sparkle")
-            return entry.category.lower() in ("fractal", "hypnotic", "reaction", "geometric")
+            return cat_l in (
+                "fractal", "supernova", "sparkle", "geometric", "reaction",
+                "particles", "dancer", "waveform", "hypnotic", "drawing",
+            )
         if self.mood == "chill":
-            return entry.category.lower() in ("hypnotic", "reaction", "drawing", "waveform")
+            return cat_l in ("hypnotic", "reaction", "drawing", "waveform", "fractal")
         if self.mood == "party":
-            return entry.category.lower() in ("dancer", "supernova", "sparkle", "particles", "waveform", "geometric")
+            return cat_l in ("dancer", "supernova", "sparkle", "particles", "waveform", "geometric", "fractal")
         return True
 
     def _select_candidate(
@@ -495,23 +597,16 @@ class PresetDirector:
         pool: list[PresetEntry] = []
         for t in tiers:
             pool.extend(e for e in self._by_tier.get(t, ()) if self._mood_filter(e, state=state))
-        if ollama_recipe and ollama_recipe.get("base_categories"):
-            cats = {str(c).lower() for c in ollama_recipe.get("base_categories", [])}
-            ol_pool = [e for e in pool if e.category.lower() in cats]
-            if len(ol_pool) >= 8:
-                pool = ol_pool
-        if not pool:
+        if len(pool) < 60:
             for t in tiers:
-                pool.extend(e for e in self._by_tier.get(t, ()) if self._mood_filter(e, state="GROOVE"))
+                pool.extend(e for e in self._by_tier.get(t, ()) if "transition" not in e.category.lower())
         if not pool:
-            for t in tiers:
-                pool.extend(self._by_tier.get(t, ()))
-        if not pool:
-            pool = self.catalog
-        return self._pick_from_pool(pool, prefer_reactive=prefer_reactive, tempo_band=tempo_band)
+            pool = [e for e in self.catalog if "transition" not in e.category.lower()] or self.catalog
+        ol_cats = {str(c).lower() for c in (ollama_recipe or {}).get("base_categories", [])}
+        return self._pick_from_pool(pool, prefer_reactive=prefer_reactive, tempo_band=tempo_band, boost_cats=ol_cats)
 
     def _inspect_speed_and_bytes(self, entry: PresetEntry) -> tuple[float, bytes | None]:
-        """Score preset shader compile/render speed and cache its raw .milk bytes in RAM."""
+        """Score preset shader speed without biasing toward legacy no-shader presets."""
         cached = self._preset_cache.get(entry.path)
         if cached is not None:
             return cached
@@ -522,17 +617,15 @@ class PresetDirector:
             txt = raw.decode("utf-8", errors="ignore")
             is_ps34 = ("PSVERSION=3" in txt) or ("PSVERSION=4" in txt)
             sh_lines = sum(1 for ln in txt.splitlines() if ln.startswith(("warp_", "comp_")))
-            has_heavy_shader = ("GetBlur3" in txt and sh_lines > 16) or ("while" in txt) or ("for(" in txt) or ("for (" in txt)
-            if sh_lines == 0 and not is_ps34 and not has_heavy_shader:
-                speed = 8.0
-            elif not is_ps34 and not has_heavy_shader and sh_lines <= 28:
-                speed = 4.5
-            elif not is_ps34 and not has_heavy_shader and sh_lines <= 40:
-                speed = 1.6
-            elif is_ps34 and sh_lines <= 35 and not has_heavy_shader:
-                speed = 0.20
+            has_extreme_loop = (("while" in txt) or ("for(" in txt) or ("for (" in txt)) and sh_lines > 36
+            # Balanced weights across ALL 9,000+ presets: no_ps & ps2 slightly preferred over ps34 (1.2 vs 0.75)
+            # so modern shaders still appear constantly without overwhelming the GTX 1050.
+            if has_extreme_loop or sh_lines > 55:
+                speed = 0.08
+            elif is_ps34:
+                speed = 0.70
             else:
-                speed = 0.02
+                speed = 1.15
             if len(self._preset_cache) >= 768:
                 self._preset_cache.pop(next(iter(self._preset_cache)))
             self._preset_cache[entry.path] = (speed, raw)
@@ -552,42 +645,38 @@ class PresetDirector:
             return 2.4 if is_slow_style else (0.45 if is_fast_style else 1.0)
         return 1.2
 
-    def _pick_from_pool(self, pool: list[PresetEntry], prefer_reactive: bool, tempo_band: str = "mid") -> PresetEntry:
+    def _pick_from_pool(
+        self,
+        pool: list[PresetEntry],
+        prefer_reactive: bool,
+        tempo_band: str = "mid",
+        boost_cats: set[str] | None = None,
+    ) -> PresetEntry:
         recent_set = set(self._recent_paths)
         sub_set = set(self._recent_subcats)
+        cat_set = set(self._recent_cats)
 
-        fresh = [e for e in pool if e.path not in recent_set and e.subcategory not in sub_set]
-        if not fresh:
+        # Prioritize unseen presets from fresh categories & subcategories for maximum surprise!
+        fresh = [e for e in pool if e.path not in recent_set and e.subcategory not in sub_set and e.category not in cat_set]
+        if len(fresh) < 12:
+            fresh = [e for e in pool if e.path not in recent_set and e.subcategory not in sub_set]
+        if len(fresh) < 12:
             fresh = [e for e in pool if e.path not in recent_set]
         if not fresh:
             fresh = pool
 
-        sample = fresh if len(fresh) <= 64 else random.sample(fresh, 64)
-
-        # Strictly prefer fast-GPU presets (no PSVERSION=3/4 or known <44 FPS lag bombs) when available
-        fast_candidates = []
-        for e in sample:
-            spd, _ = self._inspect_speed_and_bytes(e)
-            fps_mult = self.brain.preset_speed_bonus(e.path) if self.brain is not None else 1.0
-            if spd >= 1.5 and fps_mult >= 0.50:
-                fast_candidates.append((e, spd, fps_mult))
-
-        if len(fast_candidates) >= 3:
-            chosen_pool = fast_candidates
-        else:
-            chosen_pool = [
-                (e, self._inspect_speed_and_bytes(e)[0], self.brain.preset_speed_bonus(e.path) if self.brain is not None else 1.0)
-                for e in sample
-            ]
-
+        sample = fresh if len(fresh) <= 32 else random.sample(fresh, 32)
         weights = []
         entries = []
-        for e, speed, fps_mult in chosen_pool:
+        for e in sample:
+            speed, _ = self._inspect_speed_and_bytes(e)
+            fps_mult = self.brain.preset_speed_bonus(e.path) if self.brain is not None else 1.0
             base = (e.rating / 5.0) + (1.5 * e.reactivity if prefer_reactive else 0.5 * (1.0 - e.reactivity))
             t_mult = self._tempo_match_mult(e, tempo_band)
             loop_mult = self.brain.preset_loop_penalty(e.path) if self.brain is not None else 1.0
+            ol_mult = 1.45 if (boost_cats and e.category.lower() in boost_cats) else 1.0
             entries.append(e)
-            weights.append(max(0.05, base * speed * t_mult * fps_mult * loop_mult))
+            weights.append(max(0.02, base * speed * t_mult * fps_mult * loop_mult * ol_mult))
         return random.choices(entries, weights=weights, k=1)[0]
 
     def _build_fused_bytes(
@@ -661,6 +750,8 @@ class PresetDirector:
         self._beats_since_switch = 0
         self._buildup_triggered_for_phrase = False
         self._recent_paths.append(preset.path)
+        if preset.category:
+            self._recent_cats.append(preset.category)
         if preset.subcategory:
             self._recent_subcats.append(preset.subcategory)
 

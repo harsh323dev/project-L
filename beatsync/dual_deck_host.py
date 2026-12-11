@@ -271,6 +271,11 @@ class DualDeckHost:
         exp = self._deck_expected_gen[standby]
         return exp > 0 and int(self._hdrs[standby][2]) == exp
 
+    def is_standby_compiling(self) -> bool:
+        standby = 1 - self._active_idx
+        exp = self._deck_expected_gen[standby]
+        return exp > 0 and int(self._hdrs[standby][2]) != exp
+
     def set_standby_live(self, live: bool) -> None:
         standby = 1 - self._active_idx
         self._standby_dual_live = bool(live)
@@ -311,6 +316,11 @@ class DualDeckHost:
     def active_work_ms(self) -> float:
         return float(self._hdrs[self._active_idx][6]) / 1000.0
 
+    def standby_shader_ms(self) -> float:
+        """Exact single-frame GPU render time (ms) measured during Deck B background preload."""
+        stb = 1 - self._active_idx
+        return float(self._hdrs[stb][7]) / 1000.0
+
     def effective_fps(self) -> float:
         return self._delivered_fps
 
@@ -344,8 +354,9 @@ class DualDeckHost:
 
         rms = float(np.sqrt(np.mean(stereo_f32 * stereo_f32) + 1e-12))
         if rms > 0.0015:
-            target_gain = float(np.clip(0.18 / rms, 0.7, 6.0))
-            self._agc_gain = 0.88 * self._agc_gain + 0.12 * target_gain
+            # Ultra-slow AGC (~4s release) preserves full dynamic kick/drop transients for projectM
+            target_gain = float(np.clip(0.20 / rms, 0.75, 5.0))
+            self._agc_gain = 0.996 * self._agc_gain + 0.004 * target_gain
             scaled = np.tanh(stereo_f32 * self._agc_gain).astype(np.float32)
         else:
             scaled = stereo_f32
@@ -374,16 +385,16 @@ class DualDeckHost:
             self._delivered_count = 0
             self._delivered_win_t = now_pf
 
-        # Adaptive GPU headroom gate: pause live Deck B if active preset exceeds 5.5ms/frame
+        # Adaptive GPU headroom gate: pause live Deck B if active preset exceeds 4.5ms/frame
         work_ms = self.active_work_ms()
-        if work_ms > 5.5 and self._dual_headroom_ok:
+        if work_ms > 4.5 and self._dual_headroom_ok:
             self._dual_headroom_ok = False
             if self._standby_dual_live:
                 try:
                     self._pipes[stb].send(("set_active", False))
                 except Exception:
                     pass
-        elif work_ms > 0.1 and work_ms < 4.0 and not self._dual_headroom_ok:
+        elif work_ms > 0.1 and work_ms < 3.2 and not self._dual_headroom_ok:
             self._dual_headroom_ok = True
             if self._standby_dual_live and self.is_standby_ready():
                 try:

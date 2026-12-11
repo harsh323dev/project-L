@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import random
 import numpy as np
 
 
@@ -62,6 +63,7 @@ uniform sampler2D u_trail;
 uniform float u_time;
 uniform float u_zoom;
 uniform float u_angle;
+uniform vec2  u_pan;
 uniform float u_kaleido;
 uniform float u_kaleido_folds;
 uniform float u_prism;
@@ -110,7 +112,7 @@ vec2 transformUV(vec2 uv, float zoom, float angle, float kaleido, float folds) {
     float c = cos(angle);
     float s = sin(angle);
     p = mat2(c, -s, s, c) * p;
-    p /= max(zoom, 0.25);
+    p = p / max(zoom, 0.25) + u_pan;
     p.x /= u_aspect;
     return p + 0.5;
 }
@@ -271,6 +273,8 @@ class StageVJCompositor:
         self._time = 0.0
         self._zoom = 1.0
         self._angle = 0.0
+        self._pan_x = 0.0
+        self._pan_y = 0.0
         self._sway_dir = 1.0
         self._kick_env = 0.0
         self._drop_flash = 0.0
@@ -349,6 +353,7 @@ class StageVJCompositor:
         self._glUseProgram = self._proc(b"glUseProgram", None, ctypes.c_uint)
         self._glGetUniformLocation = self._proc(b"glGetUniformLocation", ctypes.c_int, ctypes.c_uint, ctypes.c_char_p)
         self._glUniform1f = self._proc(b"glUniform1f", None, ctypes.c_int, ctypes.c_float)
+        self._glUniform2f = self._proc(b"glUniform2f", None, ctypes.c_int, ctypes.c_float, ctypes.c_float)
         self._glUniform1i = self._proc(b"glUniform1i", None, ctypes.c_int, ctypes.c_int)
         self._glGenVertexArrays = self._proc(b"glGenVertexArrays", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
         self._glDeleteVertexArrays = self._proc(b"glDeleteVertexArrays", None, ctypes.c_int, ctypes.POINTER(ctypes.c_uint))
@@ -400,6 +405,7 @@ class StageVJCompositor:
         self._u_time = self._glGetUniformLocation(prog, b"u_time")
         self._u_zoom = self._glGetUniformLocation(prog, b"u_zoom")
         self._u_angle = self._glGetUniformLocation(prog, b"u_angle")
+        self._u_pan = self._glGetUniformLocation(prog, b"u_pan")
         self._u_kaleido = self._glGetUniformLocation(prog, b"u_kaleido")
         self._u_folds = self._glGetUniformLocation(prog, b"u_kaleido_folds")
         self._u_prism = self._glGetUniformLocation(prog, b"u_prism")
@@ -478,7 +484,7 @@ class StageVJCompositor:
         self._zoom = 0.84
         self._shockwave = 0.02
         self._shock_amp = 1.0
-        self._kaleido_folds = float(np.random.choice([4.0, 6.0, 8.0]))
+        self._kaleido_folds = float(random.choice((4.0, 6.0, 8.0)))
 
     def update(
         self,
@@ -497,6 +503,8 @@ class StageVJCompositor:
         mix_mode_idx: int = 0,
         fx_intensity: float = 1.0,
         brain_level: float = 0.05,
+        beat_phase: float = 0.0,
+        bar_beat: int = 0,
     ) -> None:
         dt = float(np.clip(dt, 0.001, 0.1))
         self._time += dt
@@ -506,10 +514,10 @@ class StageVJCompositor:
             self._xfade_alpha = min(1.0, self._xfade_alpha + dt / max(0.15, self._xfade_dur))
 
         if is_beat:
-            self._kick_env = min(1.4, self._kick_env * 0.25 + 0.95)
+            self._kick_env = min(1.4, self._kick_env * 0.20 + 1.0)
             self._sway_dir *= -1.0
         else:
-            self._kick_env *= math.exp(-dt * 7.5)
+            self._kick_env *= math.exp(-dt * max(5.5, (bpm / 60.0) * 3.8))
 
         if is_drop:
             self.trigger_drop_fx()
@@ -522,13 +530,20 @@ class StageVJCompositor:
             if self._shockwave > 1.45:
                 self._shock_amp = 0.0
 
-        beat_hz = max(48.0, bpm) / 60.0
+        # Exact phase-locked musical oscillators synced to song BPM and 4/4 bar
+        beat_phase_rad = 2.0 * math.pi * beat_phase
+        bar_pos = float(bar_beat) + beat_phase
+        half_bar_rad = math.pi * bar_pos         # 1 cycle per 2 beats (left/right beat swing)
+        bar_rad = 0.5 * math.pi * bar_pos        # 1 full orbit per 4-beat bar
+        beat_pulse = max(0.0, math.cos(beat_phase_rad)) ** 2  # peaks cleanly on beat=0
         bass_norm = min(1.5, sub_bass * 3.8)
         psy_mult = (1.28 if mood == "psychedelic" else (0.55 if mood == "chill" else 1.0)) * fx_intensity
 
         if not self.enabled:
             self._zoom = 1.0
             self._angle = 0.0
+            self._pan_x = 0.0
+            self._pan_y = 0.0
             self._kaleido = 0.0
             self._vignette = 0.0
             self._trail_mix = 0.0
@@ -540,39 +555,52 @@ class StageVJCompositor:
         if musical_state == "SILENT":
             target_zoom = 1.0 + 0.015 * math.sin(self._time * 0.6)
             target_angle = 0.0
+            target_px = 0.0
+            target_py = 0.0
             target_kaleido = 0.0
             target_vig = 0.0
             target_trail = 0.0
         elif musical_state == "BUILDUP":
-            target_zoom = 1.04 + 0.26 * buildup_progress + 0.05 * self._kick_env
-            target_angle = (0.06 + 0.16 * buildup_progress) * math.sin(self._time * beat_hz * 1.5)
+            target_zoom = 1.04 + 0.24 * buildup_progress + 0.05 * beat_pulse
+            target_angle = (0.05 + 0.14 * buildup_progress) * math.sin(half_bar_rad * 2.0)
+            target_px = 0.025 * buildup_progress * math.cos(bar_rad * 2.0)
+            target_py = 0.020 * buildup_progress * math.sin(bar_rad * 2.0)
             target_kaleido = (0.36 * buildup_progress) if mood == "psychedelic" else 0.0
             target_vig = 0.45 * buildup_progress
             target_trail = 0.15 + 0.14 * buildup_progress
         elif musical_state in ("DROP", "PEAK"):
-            target_zoom = 1.03 + 0.18 * self._kick_env + 0.05 * bass_norm
-            target_angle = 0.075 * psy_mult * self._sway_dir * self._kick_env + 0.03 * math.sin(self._time * beat_hz * 0.5)
-            target_kaleido = (0.48 * self._kick_env + 0.20) if mood in ("psychedelic", "party") else 0.0
+            target_zoom = 1.04 + 0.14 * self._kick_env + 0.05 * beat_pulse + 0.04 * bass_norm
+            target_angle = 0.085 * psy_mult * math.sin(half_bar_rad) + 0.035 * self._sway_dir * self._kick_env
+            target_px = 0.036 * psy_mult * math.sin(bar_rad)
+            target_py = 0.024 * psy_mult * math.sin(half_bar_rad)
+            target_kaleido = (0.42 * self._kick_env + 0.18 * beat_pulse) if mood in ("psychedelic", "party") else 0.0
             target_vig = 0.14
             target_trail = 0.18 if mood == "psychedelic" else 0.12
         elif musical_state == "CHILL":
-            target_zoom = 1.02 + 0.04 * math.sin(self._time * beat_hz * 0.5) + 0.03 * self._kick_env
-            target_angle = 0.025 * math.sin(self._time * 0.45)
-            target_kaleido = 0.16 * (0.5 + 0.5 * math.sin(self._time * 0.25)) if mood == "psychedelic" else 0.0
+            target_zoom = 1.02 + 0.035 * math.cos(beat_phase_rad) + 0.03 * self._kick_env
+            target_angle = 0.035 * math.sin(bar_rad)
+            target_px = 0.018 * math.sin(bar_rad)
+            target_py = 0.014 * math.cos(bar_rad)
+            target_kaleido = 0.14 * (0.5 + 0.5 * math.sin(bar_rad)) if mood == "psychedelic" else 0.0
             target_vig = 0.05
             target_trail = 0.16 if mood == "psychedelic" else 0.08
         else:  # GROOVE
-            target_zoom = 1.01 + 0.10 * self._kick_env + 0.03 * math.sin(self._time * beat_hz)
-            target_angle = 0.048 * psy_mult * math.sin(self._time * beat_hz * 0.5)
-            target_kaleido = (0.24 * self._kick_env) if mood == "psychedelic" and energy_level > 0.38 else 0.0
+            target_zoom = 1.02 + 0.08 * self._kick_env + 0.04 * beat_pulse
+            target_angle = 0.060 * psy_mult * math.sin(half_bar_rad)
+            target_px = 0.026 * psy_mult * math.sin(bar_rad)
+            target_py = 0.018 * psy_mult * math.cos(half_bar_rad)
+            target_kaleido = (0.20 * self._kick_env + 0.08 * beat_pulse) if mood == "psychedelic" and energy_level > 0.35 else 0.0
             target_vig = 0.08
             target_trail = 0.14 if mood == "psychedelic" else 0.08
 
-        lerp_z = 1.0 - math.exp(-dt * (15.0 if musical_state in ("DROP", "PEAK") else 9.0))
-        lerp_a = 1.0 - math.exp(-dt * 8.0)
+        tempo_scale = max(0.8, min(1.8, bpm / 120.0))
+        lerp_z = 1.0 - math.exp(-dt * (18.0 if musical_state in ("DROP", "PEAK") else 12.0) * tempo_scale)
+        lerp_a = 1.0 - math.exp(-dt * 11.0 * tempo_scale)
         self._zoom += (target_zoom - self._zoom) * lerp_z
         self._angle += (target_angle - self._angle) * lerp_a
-        self._kaleido += (target_kaleido - self._kaleido) * (1.0 - math.exp(-dt * 5.0))
+        self._pan_x += (target_px - self._pan_x) * lerp_a
+        self._pan_y += (target_py - self._pan_y) * lerp_a
+        self._kaleido += (target_kaleido - self._kaleido) * (1.0 - math.exp(-dt * 6.5 * tempo_scale))
         self._vignette += (target_vig - self._vignette) * (1.0 - math.exp(-dt * 4.0))
         self._trail_mix += (target_trail - self._trail_mix) * (1.0 - math.exp(-dt * 3.0))
 
@@ -581,7 +609,6 @@ class StageVJCompositor:
         self._mix_amt += (target_mix - self._mix_amt) * (1.0 - math.exp(-dt * 6.0))
         self._mix_mode = int(mix_mode_idx)
 
-        # Mandala visibility grows smoothly as AI brain & Ollama learn
         if self.mandala_enabled:
             base_m = 0.22 + 0.62 * self._brain_level
             if musical_state in ("DROP", "PEAK"):
@@ -591,7 +618,7 @@ class StageVJCompositor:
             self._mandala_amt = 0.0
 
         if mood in ("psychedelic", "party"):
-            hue_speed = (0.20 + 0.62 * min(1.0, mid * 3.0 + high * 4.0)) * fx_intensity
+            hue_speed = (bpm / 60.0) * (0.28 + 0.45 * min(1.0, mid * 3.0 + high * 4.0)) * fx_intensity
             self._hue_phase = (self._hue_phase + dt * hue_speed) % (2.0 * math.pi)
         else:
             self._hue_phase *= math.exp(-dt * 2.0)
@@ -626,6 +653,7 @@ class StageVJCompositor:
         if self.enabled:
             self._glUniform1f(self._u_zoom, self._zoom)
             self._glUniform1f(self._u_angle, self._angle)
+            self._glUniform2f(self._u_pan, self._pan_x, self._pan_y)
             self._glUniform1f(self._u_kaleido, self._kaleido)
             self._glUniform1f(self._u_folds, self._kaleido_folds)
             self._glUniform1f(self._u_prism, 0.002 + 0.012 * self._kick_env + 0.018 * self._drop_flash)
@@ -638,6 +666,7 @@ class StageVJCompositor:
         else:
             self._glUniform1f(self._u_zoom, 1.0)
             self._glUniform1f(self._u_angle, 0.0)
+            self._glUniform2f(self._u_pan, 0.0, 0.0)
             self._glUniform1f(self._u_kaleido, 0.0)
             self._glUniform1f(self._u_folds, 6.0)
             self._glUniform1f(self._u_prism, 0.0)

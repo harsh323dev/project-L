@@ -16,6 +16,8 @@ class AnalysisState:
     high: float = 0.0
     bpm: float = 120.0
     beat_count: int = 0
+    beat_phase: float = 0.0  # 0.0..1.0 continuous PLL position within current beat
+    bar_beat: int = 0        # 0..3 beat index within 4/4 bar
     is_beat: bool = False
     is_drop: bool = False
     is_song_change: bool = False
@@ -61,6 +63,7 @@ class AudioAnalyzer:
 
         self._time_sec: float = 0.0
         self._last_beat_time: float = -10.0
+        self._last_acoustic_beat_time: float = -10.0
         self._last_drop_time: float = -10.0
         self._last_audio_time: float = -10.0
         self._last_song_change_time: float = -10.0
@@ -94,6 +97,8 @@ class AudioAnalyzer:
         self._pending_band: str | None = None
         self._pending_band_beats: int = 0
         self.beat_count: int = 0
+        self._beat_phase: float = 0.0
+        self._bar_beat: int = 0
         self.latest = AnalysisState()
 
     def set_sample_rate(self, sample_rate: int) -> None:
@@ -241,26 +246,61 @@ class AudioAnalyzer:
         elif self._silence_started_at is None and (self._time_sec - self._last_audio_time) > 0.35:
             self._silence_started_at = self._time_sec
 
+        # Continuous Phase-Locked Loop (PLL) beat phase tracker
+        phase_before = self._beat_phase
+        self._beat_phase += dt * (self.bpm / 60.0)
+        wrapped = False
+        if self._beat_phase >= 1.0:
+            self._beat_phase %= 1.0
+            self._bar_beat = (self._bar_beat + 1) % 4
+            wrapped = True
+
         # Beat onset detection
         is_beat = False
         is_tempo_cross = False
         beat_strength = 0.0
+        beat_sec = 60.0 / max(self.bpm, 48.0)
         if is_active and len(self._flux_hist) >= 12:
             hist_arr = np.fromiter(self._flux_hist, dtype=np.float32)
             mean_f = float(np.mean(hist_arr))
             std_f = float(np.std(hist_arr))
             k = 1.45 / self.sensitivity
             thresh = mean_f + k * std_f + 0.010
-            if flux > thresh and (self._time_sec - self._last_beat_time) >= 0.21:
+            if flux > thresh and (self._time_sec - self._last_acoustic_beat_time) >= 0.24:
                 is_beat = True
                 beat_strength = min(3.0, (flux - mean_f) / max(std_f, 1e-4))
-                ibi = self._time_sec - self._last_beat_time
+                ibi = self._time_sec - self._last_acoustic_beat_time
+                self._last_acoustic_beat_time = self._time_sec
                 self._last_beat_time = self._time_sec
                 self.beat_count += 1
                 tempo_shifted, is_tempo_cross = self._update_bpm(ibi)
                 if tempo_shifted and (self._time_sec - self._last_song_change_time) >= 5.0:
                     is_song_change = True
                     self._last_song_change_time = self._time_sec
+
+                # Phase-lock continuous beat oscillator to real kick onset
+                err = self._beat_phase - (1.0 if self._beat_phase >= 0.5 else 0.0)
+                if abs(err) <= 0.28:
+                    self._beat_phase = (self._beat_phase - 0.50 * err) % 1.0
+                elif beat_strength >= 1.35:
+                    self._beat_phase = 0.0
+                    if err > 0.28:
+                        self._bar_beat = (self._bar_beat + 1) % 4
+
+        # Maintain steady beat grid pulse on PLL wrap ONLY when no recent acoustic kick fired
+        if (
+            not is_beat
+            and wrapped
+            and is_active
+            and phase_before > 0.5
+            and rms_inst > silence_floor * 2.2
+            and (self._time_sec - self._last_beat_time) >= 0.72 * beat_sec
+            and (self._time_sec - self._last_acoustic_beat_time) >= 0.72 * beat_sec
+        ):
+            is_beat = True
+            beat_strength = 0.72
+            self._last_beat_time = self._time_sec
+            self.beat_count += 1
 
         # Spectral timbre shift for gapless track changes
         if is_active and (self._time_sec - self._last_song_change_time) >= 10.0 and self._time_sec >= 8.0:
@@ -418,6 +458,8 @@ class AudioAnalyzer:
             high=high,
             bpm=self.bpm,
             beat_count=self.beat_count,
+            beat_phase=self._beat_phase,
+            bar_beat=self._bar_beat,
             is_beat=is_beat,
             is_drop=is_drop,
             is_song_change=is_song_change,
@@ -445,11 +487,12 @@ class AudioAnalyzer:
         """Update BPM across 48..205 BPM and return (tempo_shifted, tempo_band_crossed)."""
         if ibi <= 0.05 or ibi > 2.5:
             return False, False
-        # Preserve 48..205 BPM range (0.29s .. 1.25s); fold only extreme double/missed triggers
+        # Preserve 56..180 BPM range cleanly without jittering to double-time hi-hats
         folded = ibi
-        while folded < 0.29:
+        fast_floor = 0.31 if self.bpm >= 152.0 else 0.345
+        while folded < fast_floor:
             folded *= 2.0
-        while folded > 1.25:
+        while folded > 1.15:
             folded *= 0.5
 
         self._recent_ibis.append(folded)

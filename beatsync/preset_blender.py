@@ -187,7 +187,7 @@ def _inject_bpm_motion(
                 insert_idx = i
 
     beat_rad = 2.0 * math.pi * max(48.0, min(205.0, bpm)) / 60.0
-    amp = 0.012 if mood == "psychedelic" else (0.015 if mood == "party" else 0.006)
+    amp = 0.0045 if mood == "psychedelic" else (0.006 if mood == "party" else 0.0025)
     amp *= 0.75 + 0.55 * max(0.0, min(1.0, energy_level))
 
     pf_lines = [

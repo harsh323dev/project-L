@@ -135,10 +135,10 @@ def main(argv: list[str] | None = None) -> int:
         height=args.height,
         fullscreen=fullscreen,
         fps=args.fps,
-        deck_w=960,
-        deck_h=540,
-        mesh_x=48,
-        mesh_y=27,
+        deck_w=854,
+        deck_h=480,
+        mesh_x=44,
+        mesh_y=24,
     )
     host.set_beat_sensitivity(1.30 * args.sensitivity)
     host.stage_vj.enabled = cfg.stage_vj_enabled
@@ -162,6 +162,8 @@ def main(argv: list[str] | None = None) -> int:
     pending_swap_smooth: bool = True
     pending_swap_dur: float = 1.0
     pending_radial: bool = False
+    pending_swap_urgent: bool = False
+    pending_ready_at: float = 0.0
 
     show_meter = (not args.quiet) and (sys.stdout is not None)
     last_title_update = 0.0
@@ -209,13 +211,8 @@ def main(argv: list[str] | None = None) -> int:
                                 pending_swap_smooth = True
                                 pending_swap_dur = 0.9
                                 pending_radial = True
-
-            # Complete any background standby preset compile with 0.0ms swap
-            if pending_swap_gen is not None and host.is_standby_ready():
-                host.switch_to_standby(smooth=pending_swap_smooth, soft_duration=pending_swap_dur, radial_wipe=pending_radial)
-                pending_swap_gen = None
-                director.standby_entry = None
-                slow_preset_frames = 0
+                                pending_swap_urgent = True
+                                pending_ready_at = 0.0
 
             for ev_type, arg1, arg2 in host.poll_events():
                 if ev_type == "quit":
@@ -238,6 +235,8 @@ def main(argv: list[str] | None = None) -> int:
                         pending_swap_smooth = True
                         pending_swap_dur = 0.9
                         pending_radial = True
+                        pending_swap_urgent = True
+                        pending_ready_at = 0.0
                 elif ev_type == "key":
                     sym, mod = arg1, arg2
                     if sym in (SDLK_ESCAPE, SDLK_q):
@@ -255,6 +254,8 @@ def main(argv: list[str] | None = None) -> int:
                             pending_swap_smooth = True
                             pending_swap_dur = 0.9
                             pending_radial = False
+                            pending_swap_urgent = True
+                            pending_ready_at = 0.0
                     elif sym == SDLK_LEFT:
                         c = director.force_previous(now)
                         if c:
@@ -264,6 +265,8 @@ def main(argv: list[str] | None = None) -> int:
                             pending_swap_smooth = True
                             pending_swap_dur = 0.9
                             pending_radial = False
+                            pending_swap_urgent = True
+                            pending_ready_at = 0.0
                     elif sym == SDLK_d:
                         brain.record_manual_drop(analyzer.latest.drop_features)
                         analyzer.learned_drop_weights = brain.drop_w
@@ -278,6 +281,8 @@ def main(argv: list[str] | None = None) -> int:
                                     root_dir / c.preset.path, c.preset_bytes
                                 )
                                 pending_swap_smooth = False
+                                pending_swap_urgent = True
+                                pending_ready_at = 0.0
                     elif sym == SDLK_l:
                         locked = director.toggle_lock()
                         if locked:
@@ -375,6 +380,51 @@ def main(argv: list[str] | None = None) -> int:
             if state.musical_state == "BUILDUP" and state.is_beat and state.buildup_progress >= 0.30:
                 host.trigger_touch_ripple(int(host._draw_w * 0.5), int(host._draw_h * 0.5))
 
+            # Complete background standby compile cleanly aligned ON the next musical beat
+            if pending_swap_gen is not None and host.is_standby_ready():
+                stb_ms = host.standby_shader_ms()
+                if stb_ms > 20.0 and getattr(director, "_preflight_retries", 0) < 2:
+                    director._preflight_retries = getattr(director, "_preflight_retries", 0) + 1
+                    if getattr(director, "_pending_target_path", None):
+                        brain.preset_fps_scores[director._pending_target_path] = round(1000.0 / max(stb_ms, 1.0), 1)
+                    pending_swap_gen = None
+                    pending_ready_at = 0.0
+                    director.standby_entry = None
+                    c_fast = director.force_next(now, smooth=pending_swap_smooth, reason="FAST-RETRY")
+                    if c_fast:
+                        director._pending_target_path = c_fast.preset.path
+                        pending_swap_gen = host.load_on_standby_and_swap_when_ready(
+                            root_dir / c_fast.preset.path, c_fast.preset_bytes
+                        )
+                else:
+                    if pending_ready_at <= 0.0:
+                        pending_ready_at = now
+                    on_beat_win = (
+                        state.is_beat
+                        or state.beat_phase <= 0.12
+                        or state.beat_phase >= 0.88
+                        or state.musical_state == "SILENT"
+                    )
+                    if pending_swap_urgent or on_beat_win or (now - pending_ready_at) >= 0.65:
+                        director._preflight_retries = 0
+                        host.switch_to_standby(
+                            smooth=pending_swap_smooth,
+                            soft_duration=pending_swap_dur,
+                            radial_wipe=pending_radial,
+                        )
+                        pending_swap_gen = None
+                        pending_ready_at = 0.0
+                        pending_swap_urgent = False
+                        director.standby_entry = None
+                        slow_preset_frames = 0
+            elif pending_swap_gen is None and host.is_standby_ready() and director.standby_entry is not None:
+                stb_ms = host.standby_shader_ms()
+                if stb_ms > 20.0 and getattr(director, "_preflight_retries", 0) < 2:
+                    director._preflight_retries = getattr(director, "_preflight_retries", 0) + 1
+                    brain.preset_fps_scores[director.standby_entry.path] = round(1000.0 / max(stb_ms, 1.0), 1)
+                    director.standby_entry = None
+                    host.set_standby_live(False)
+
             # Auto-evict any active preset whose GPU render time exceeds 11.5ms/frame (>0.3s)
             if (
                 pending_swap_gen is None
@@ -396,6 +446,8 @@ def main(argv: list[str] | None = None) -> int:
                             pending_swap_smooth = True
                             pending_swap_dur = 0.7
                             pending_radial = False
+                            pending_swap_urgent = False
+                            pending_ready_at = 0.0
                 else:
                     slow_preset_frames = max(0, slow_preset_frames - 1)
 
@@ -412,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
                 is_tempo_cross=state.is_tempo_cross,
                 tempo_band=state.tempo_band,
                 energy_level=state.energy_level,
+                beat_phase=state.beat_phase,
             )
             if decision is not None:
                 ctx = brain.build_context(
@@ -431,18 +484,31 @@ def main(argv: list[str] | None = None) -> int:
                     host.switch_to_standby(
                         smooth=decision.smooth,
                         soft_duration=decision.soft_duration,
-                        radial_wipe=(decision.reason in ("NEW-SONG", "TEMPO-CROSS")),
+                        radial_wipe=(decision.reason in ("NEW-SONG", "TEMPO-CROSS", "BEAT-SURGE")),
                     )
                     pending_swap_gen = None
+                    pending_ready_at = 0.0
+                    pending_swap_urgent = False
+                elif decision.from_standby and host._deck_expected_gen[1 - host._active_idx] > 0:
+                    # Wait cleanly for already-compiling standby instead of restarting load
+                    pending_swap_gen = host._deck_expected_gen[1 - host._active_idx]
+                    pending_swap_smooth = decision.smooth
+                    pending_swap_dur = decision.soft_duration
+                    pending_radial = decision.reason in ("NEW-SONG", "TEMPO-CROSS", "BEAT-SURGE")
+                    pending_swap_urgent = decision.reason == "DROP"
+                    pending_ready_at = 0.0
                 else:
                     # Background compile so display loop stays 100% lagless
+                    director._pending_target_path = decision.preset.path
                     pending_swap_gen = host.load_on_standby_and_swap_when_ready(
                         root_dir / decision.preset.path,
                         decision.preset_bytes,
                     )
                     pending_swap_smooth = decision.smooth
                     pending_swap_dur = decision.soft_duration
-                    pending_radial = decision.reason in ("NEW-SONG", "TEMPO-CROSS")
+                    pending_radial = decision.reason in ("NEW-SONG", "TEMPO-CROSS", "BEAT-SURGE")
+                    pending_swap_urgent = decision.reason == "DROP"
+                    pending_ready_at = 0.0
 
                 cut_type = "HARD CUT" if not decision.smooth else f"GPU MORPH {decision.soft_duration:.2f}s"
                 mix_tag = f" + {decision.accent_name}" if decision.accent_name else ""
@@ -452,23 +518,27 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif (
                 pending_swap_gen is None
-                and (now - director._last_switch_time) >= 2.0
-                and (not host.is_standby_ready() or director.standby_tempo_band != state.tempo_band)
+                and (now - director._last_switch_time) >= 0.4
+                and not host.is_standby_compiling()
+                and (not host.is_standby_ready() or director.standby_entry is None)
                 and not state.is_drop
             ):
-                prep = director.prepare_standby_fusion(
-                    state.bpm,
-                    state.tempo_band,
-                    state.energy_level,
-                    prefer_accent_cat=cur_arm.prefer_accent_cat,
-                    ollama_recipe=ollama.current_recipe,
-                )
-                if prep is not None:
-                    prep_entry, prep_bytes, _ = prep
+                bg_item = director.take_bg_prepared()
+                if bg_item is not None:
+                    prep_entry, prep_bytes, _, _ = bg_item
                     host.preload_standby_async(
                         root_dir / prep_entry.path,
                         preset_bytes=prep_bytes,
                         keep_live=cfg.dual_mix_enabled,
+                    )
+                else:
+                    director.start_bg_prepare(
+                        bpm=state.bpm,
+                        tempo_band=state.tempo_band,
+                        energy_level=state.energy_level,
+                        state=(state.musical_state if state.musical_state in ("DROP", "PEAK", "GROOVE", "CHILL") else "GROOVE"),
+                        prefer_accent_cat=cur_arm.prefer_accent_cat,
+                        ollama_recipe=ollama.current_recipe,
                     )
 
             # Live dual-deck blending amount when standby deck is warm, active, and within GPU headroom
@@ -501,6 +571,8 @@ def main(argv: list[str] | None = None) -> int:
                 mix_mode_idx=mix_idx,
                 fx_intensity=cur_arm.fx_intensity,
                 brain_level=brain_level,
+                beat_phase=state.beat_phase,
+                bar_beat=state.bar_beat,
             )
             host.render_frame(mood=director.mood)
             host.pace_frame(frame_p0, target_dt)
