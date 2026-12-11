@@ -116,7 +116,7 @@ class AudioAnalyzer:
         self._bass_mask = (freqs >= 95.0) & (freqs < 250.0)
         self._mid_mask = (freqs >= 250.0) & (freqs < 2500.0)
         self._high_mask = (freqs >= 2500.0) & (freqs < 12000.0)
-        self._punch_mask = (freqs >= 30.0) & (freqs < 250.0)
+        self._punch_mask = (freqs >= 30.0) & (freqs < 175.0)
 
     def process_stereo(self, stereo_f32: np.ndarray) -> AnalysisState:
         """Analyze an incoming (N, 2) float32 chunk and return aggregated frame state."""
@@ -196,13 +196,12 @@ class AudioAnalyzer:
         mid = float(np.sqrt(np.mean(mag[self._mid_mask] ** 2) + 1e-12))
         high = float(np.sqrt(np.mean(mag[self._high_mask] ** 2) + 1e-12))
 
-        # Spectral flux (positive changes only)
+        # Spectral flux: weight low sub-kick punch cleanly so 200Hz+ melodic bass/synths never drift BPM
         diff = np.maximum(0.0, mag - self._prev_mag)
         self._prev_mag = mag
         punch_flux = float(np.sum(diff[self._punch_mask]))
         sub_flux = float(np.sum(diff[self._sub_mask]))
-        full_flux = float(np.sum(diff))
-        flux = 0.70 * punch_flux + 0.30 * full_flux
+        flux = 0.55 * punch_flux + 0.45 * sub_flux
 
         # Update envelopes (tuned for ~5.8 ms hop rate = 172 hops/sec)
         self._rms_fast = 0.84 * self._rms_fast + 0.16 * rms
@@ -255,16 +254,17 @@ class AudioAnalyzer:
             self._bar_beat = (self._bar_beat + 1) % 4
             wrapped = True
 
-        # Beat onset detection
+        # Beat onset detection (stable BPM threshold unaffected by extreme slider boost)
         is_beat = False
         is_tempo_cross = False
         beat_strength = 0.0
         beat_sec = 60.0 / max(self.bpm, 48.0)
+        beat_sens = min(1.35, max(0.60, self.sensitivity))
         if is_active and len(self._flux_hist) >= 12:
             hist_arr = np.fromiter(self._flux_hist, dtype=np.float32)
             mean_f = float(np.mean(hist_arr))
             std_f = float(np.std(hist_arr))
-            k = 1.45 / self.sensitivity
+            k = 1.45 / beat_sens
             thresh = mean_f + k * std_f + 0.010
             if flux > thresh and (self._time_sec - self._last_acoustic_beat_time) >= 0.24:
                 is_beat = True
@@ -302,21 +302,12 @@ class AudioAnalyzer:
             self._last_beat_time = self._time_sec
             self.beat_count += 1
 
-        # Spectral timbre shift for gapless track changes
-        if is_active and (self._time_sec - self._last_song_change_time) >= 10.0 and self._time_sec >= 8.0:
-            nf = float(np.linalg.norm(self._band_fast))
-            ns = float(np.linalg.norm(self._band_slow))
-            if nf > 1e-4 and ns > 1e-4:
-                cos_sim = float(np.dot(self._band_fast, self._band_slow) / (nf * ns))
-                if cos_sim < 0.72:
-                    is_song_change = True
-                    self._last_song_change_time = self._time_sec
-
-        # Buildup & pre-drop dip tracking (require sustained >= 0.65s buildup so single kicks don't count)
+        # Do NOT fire fake NEW-SONG on mid-song timbre/melody changes (only real silence gaps,
+        # real media player track changes, or confirmed multi-beat tempo shifts trigger NEW-SONG).
         in_buildup = (
             is_active
-            and self._high_fast > 1.24 * max(self._high_slow, 1e-5)
-            and self._sub_fast < 0.90 * max(self._sub_med, 1e-5)
+            and self._high_fast > 1.30 * max(self._high_slow, 1e-5)
+            and self._sub_fast < 0.72 * max(self._sub_med, 1e-5)
         )
         if in_buildup:
             if self._buildup_started_at is None:
@@ -389,23 +380,24 @@ class AudioAnalyzer:
             z = float(np.dot(self.learned_drop_weights, np.asarray(drop_feats, dtype=np.float32)) + self.learned_drop_bias)
             drop_prob = 1.0 / (1.0 + float(np.exp(-np.clip(z, -12.0, 12.0))))
 
+        drop_sens = min(1.50, max(0.60, self.sensitivity))
         drop_trigger = is_beat or sub_onset
-        has_real_bass = sub_inst > (0.010 / self.sensitivity) and sub_inst >= 0.55 * max(prev_sub_peak, self._sub_slow)
+        has_real_bass = sub_inst > (0.010 / drop_sens) and sub_inst >= 0.60 * max(prev_sub_peak, self._sub_slow)
         if drop_trigger and self._time_sec >= 2.0 and since_drop >= 5.5 and has_real_bass:
             if (
                 recent_tension
-                and sub_ratio_med >= (1.30 / self.sensitivity)
-                and rms_ratio_med >= 1.10
+                and sub_ratio_med >= max(1.18, 1.35 / drop_sens)
+                and rms_ratio_med >= 1.12
             ):
                 is_drop = True
             elif (
-                sub_ratio_med >= max(1.42, 1.80 / self.sensitivity)
-                and sub_ratio_peak >= max(1.28, 1.48 / self.sensitivity)
-                and rms_ratio_med >= max(1.16, 1.30 / self.sensitivity)
+                sub_ratio_med >= max(1.42, 1.80 / drop_sens)
+                and sub_ratio_peak >= max(1.28, 1.48 / drop_sens)
+                and rms_ratio_med >= max(1.16, 1.30 / drop_sens)
                 and sub_ratio_slow >= 1.50
             ):
                 is_drop = True
-            elif drop_prob >= (0.68 / self.sensitivity) and sub_ratio_med >= 1.35:
+            elif drop_prob >= max(0.55, 0.72 / drop_sens) and sub_ratio_med >= 1.38:
                 is_drop = True
 
         if is_drop:

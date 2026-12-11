@@ -553,7 +553,7 @@ class StageVJCompositor:
             return
 
         if musical_state == "SILENT":
-            target_zoom = 1.0 + 0.015 * math.sin(self._time * 0.6)
+            target_zoom = 1.0 + 0.012 * math.sin(self._time * 0.6)
             target_angle = 0.0
             target_px = 0.0
             target_py = 0.0
@@ -561,37 +561,37 @@ class StageVJCompositor:
             target_vig = 0.0
             target_trail = 0.0
         elif musical_state == "BUILDUP":
-            target_zoom = 1.04 + 0.24 * buildup_progress + 0.05 * beat_pulse
-            target_angle = (0.05 + 0.14 * buildup_progress) * math.sin(half_bar_rad * 2.0)
-            target_px = 0.025 * buildup_progress * math.cos(bar_rad * 2.0)
-            target_py = 0.020 * buildup_progress * math.sin(bar_rad * 2.0)
-            target_kaleido = (0.36 * buildup_progress) if mood == "psychedelic" else 0.0
-            target_vig = 0.45 * buildup_progress
-            target_trail = 0.15 + 0.14 * buildup_progress
+            target_zoom = 1.02 + 0.16 * buildup_progress + 0.04 * self._kick_env
+            target_angle = (0.02 + 0.05 * buildup_progress) * math.sin(half_bar_rad)
+            target_px = 0.0
+            target_py = 0.0
+            target_kaleido = (0.28 * buildup_progress) if mood == "psychedelic" else 0.0
+            target_vig = 0.35 * buildup_progress
+            target_trail = 0.12 + 0.10 * buildup_progress
         elif musical_state in ("DROP", "PEAK"):
-            target_zoom = 1.04 + 0.14 * self._kick_env + 0.05 * beat_pulse + 0.04 * bass_norm
-            target_angle = 0.085 * psy_mult * math.sin(half_bar_rad) + 0.035 * self._sway_dir * self._kick_env
-            target_px = 0.036 * psy_mult * math.sin(bar_rad)
-            target_py = 0.024 * psy_mult * math.sin(half_bar_rad)
-            target_kaleido = (0.42 * self._kick_env + 0.18 * beat_pulse) if mood in ("psychedelic", "party") else 0.0
-            target_vig = 0.14
-            target_trail = 0.18 if mood == "psychedelic" else 0.12
+            target_zoom = 1.02 + 0.13 * self._kick_env + 0.04 * beat_pulse + 0.03 * bass_norm
+            target_angle = 0.045 * psy_mult * self._sway_dir * self._kick_env + 0.020 * math.sin(bar_rad)
+            target_px = 0.0
+            target_py = 0.0
+            target_kaleido = (0.36 * self._kick_env + 0.12 * beat_pulse) if mood in ("psychedelic", "party") else 0.0
+            target_vig = 0.12
+            target_trail = 0.15 if mood == "psychedelic" else 0.10
         elif musical_state == "CHILL":
-            target_zoom = 1.02 + 0.035 * math.cos(beat_phase_rad) + 0.03 * self._kick_env
-            target_angle = 0.035 * math.sin(bar_rad)
-            target_px = 0.018 * math.sin(bar_rad)
-            target_py = 0.014 * math.cos(bar_rad)
-            target_kaleido = 0.14 * (0.5 + 0.5 * math.sin(bar_rad)) if mood == "psychedelic" else 0.0
-            target_vig = 0.05
-            target_trail = 0.16 if mood == "psychedelic" else 0.08
-        else:  # GROOVE
-            target_zoom = 1.02 + 0.08 * self._kick_env + 0.04 * beat_pulse
-            target_angle = 0.060 * psy_mult * math.sin(half_bar_rad)
-            target_px = 0.026 * psy_mult * math.sin(bar_rad)
-            target_py = 0.018 * psy_mult * math.cos(half_bar_rad)
-            target_kaleido = (0.20 * self._kick_env + 0.08 * beat_pulse) if mood == "psychedelic" and energy_level > 0.35 else 0.0
-            target_vig = 0.08
-            target_trail = 0.14 if mood == "psychedelic" else 0.08
+            target_zoom = 1.01 + 0.025 * self._kick_env + 0.015 * math.cos(beat_phase_rad)
+            target_angle = 0.015 * math.sin(bar_rad)
+            target_px = 0.0
+            target_py = 0.0
+            target_kaleido = 0.0
+            target_vig = 0.04
+            target_trail = 0.12 if mood == "psychedelic" else 0.06
+        else:  # GROOVE - clean, vivid, and locked to real kicks without artificial wobble
+            target_zoom = 1.01 + 0.08 * self._kick_env + 0.025 * beat_pulse
+            target_angle = 0.024 * psy_mult * self._sway_dir * self._kick_env
+            target_px = 0.0
+            target_py = 0.0
+            target_kaleido = (0.16 * self._kick_env) if mood == "psychedelic" and energy_level > 0.55 else 0.0
+            target_vig = 0.06
+            target_trail = 0.10 if mood == "psychedelic" else 0.06
 
         tempo_scale = max(0.8, min(1.8, bpm / 120.0))
         lerp_z = 1.0 - math.exp(-dt * (18.0 if musical_state in ("DROP", "PEAK") else 12.0) * tempo_scale)

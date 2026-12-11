@@ -324,7 +324,7 @@ class PresetDirector:
         near_next_beat = on_beat or ((now_sec - self._last_beat_time) >= max(0.15, beat_sec - 0.085))
 
         # 1. BEAT DROP -> Instant zero-lag Hard Cut using preloaded standby if ready!
-        if is_drop and (now_sec - self._last_hard_cut_time) >= 2.2 and elapsed >= 0.4:
+        if is_drop and (now_sec - self._last_hard_cut_time) >= 5.0 and elapsed >= 0.4:
             self._last_hard_cut_time = now_sec
             smooth_drop = not self.hard_cuts_enabled
             if self.standby_entry is not None:
@@ -355,8 +355,8 @@ class PresetDirector:
                 energy_level=energy_level,
             )
 
-        # 2. NEW SONG OR TEMPO-BAND CROSSING -> Switch to tempo-matched hybrid preset
-        if (is_song_change and elapsed >= 1.5) or (is_tempo_cross and elapsed >= 3.5):
+        # 2. NEW SONG OR SUSTAINED TEMPO-BAND CROSSING -> Switch cleanly on section change
+        if (is_song_change and elapsed >= 2.5) or (is_tempo_cross and elapsed >= 8.0):
             reason = "TEMPO-CROSS" if (is_tempo_cross and not is_song_change) else "NEW-SONG"
             state_key = musical_state if musical_state in ("DROP", "PEAK", "GROOVE", "CHILL") else "GROOVE"
             if self.standby_entry is not None:
@@ -387,12 +387,12 @@ class PresetDirector:
                 bpm=bpm, tempo_band="slow", energy_level=energy_level,
             )
 
-        # 4. SUSTAINED BUILDUP -> Morph into rising tunnel/warp once tension has built
+        # 4. SUSTAINED BUILDUP -> Morph only on genuine prolonged tension (>2.5s), never on fast synth riffs
         if (
             musical_state == "BUILDUP"
-            and buildup_progress >= 0.35
+            and buildup_progress >= 0.72
             and not self._buildup_triggered_for_phrase
-            and elapsed >= 5.0
+            and elapsed >= 12.0
             and self._buildup_pool
             and self.mood != "chill"
         ):
@@ -409,33 +409,24 @@ class PresetDirector:
                 energy_level=energy_level,
             )
 
-        # 5. BEAT-LOCKED BAR EVOLUTION - switches strictly ON musical beats/downbeats at 8/12/16 bars!
+        # 5. MUSICAL CONTINUATION - stay with continuous melodies & grooves for 32-48 beats (~20-38s)
+        #    and transition strictly ON a musical beat when the phrase genuinely finishes.
         if musical_state not in ("SILENT", "BUILDUP"):
             max_dwell = self._adaptive_max_dwell(bpm, energy_level, musical_state)
-            target_beats = 8 if musical_state in ("DROP", "PEAK") else (16 if musical_state == "CHILL" else 12)
+            target_beats = max(32, self.min_phrase_beats * 2)
             beat_ready = near_next_beat and self._beats_since_switch >= target_beats
-            punch_cut = (
-                musical_state in ("DROP", "PEAK")
-                and on_beat
-                and beat_strength >= 1.55
-                and self._beats_since_switch >= 8
-                and elapsed >= 4.0
-                and self.standby_entry is not None
-            )
-            # Only force wall-clock fallback on beatless ambient pads (well after max_dwell + 5s)
-            ambient_fallback = (now_sec - self._last_beat_time) >= 4.0 and elapsed >= (max_dwell + 4.0)
+            ambient_fallback = (now_sec - self._last_beat_time) >= 4.0 and elapsed >= (max_dwell + 6.0)
             beat_cap_hit = near_next_beat and elapsed >= max_dwell
-            if punch_cut or (beat_ready and elapsed >= max_dwell * 0.55) or beat_cap_hit or ambient_fallback:
+            if (beat_ready and elapsed >= max_dwell * 0.65) or beat_cap_hit or ambient_fallback:
                 state_key = musical_state if musical_state in ("DROP", "PEAK", "GROOVE", "CHILL") else "GROOVE"
-                smooth_cut = not (punch_cut and self.hard_cuts_enabled)
-                morph_dur = 0.20 if not smooth_cut else float(min(1.5, max(0.45, beat_sec * 1.5)))
+                morph_dur = float(min(2.0, max(0.85, beat_sec * 2.0)))
                 if self.standby_entry is not None:
                     preset = self.standby_entry
                     acc = self.standby_accent
                     self.standby_entry = None
                     return self._record_switch(
-                        preset, smooth=smooth_cut, soft_duration=morph_dur,
-                        reason=("BEAT-SURGE" if punch_cut else "PHRASE-EVOLVE"),
+                        preset, smooth=True, soft_duration=morph_dur,
+                        reason="PHRASE-EVOLVE",
                         now_sec=now_sec, bpm=bpm, tempo_band=tempo_band,
                         energy_level=energy_level, from_standby=True, pre_accent=acc,
                     )
@@ -446,7 +437,7 @@ class PresetDirector:
                     tempo_band=tempo_band,
                 )
                 return self._record_switch(
-                    preset, smooth=smooth_cut, soft_duration=morph_dur, reason="PHRASE-EVOLVE",
+                    preset, smooth=True, soft_duration=morph_dur, reason="PHRASE-EVOLVE",
                     now_sec=now_sec, bpm=bpm, tempo_band=tempo_band, energy_level=energy_level,
                 )
 
@@ -534,19 +525,19 @@ class PresetDirector:
         return preset, fused_bytes, accent_name
 
     def _adaptive_max_dwell(self, bpm: float, energy_level: float, musical_state: str = "GROOVE") -> float:
-        """Rapid, beat-synced dwell window (3.5s..13.5s max so visuals constantly evolve)."""
+        """Let continuous tunes & drops breathe properly (20-38s) instead of chopping every 5s."""
         if musical_state in ("DROP", "PEAK"):
-            base = 7.5 - 2.0 * float(min(1.0, max(0.0, energy_level)))
+            base = 24.0 - 4.0 * float(min(1.0, max(0.0, energy_level)))
         elif musical_state == "CHILL":
-            base = 13.0
+            base = 36.0
         else:
-            base = 10.5 - 2.5 * float(min(1.0, max(0.0, energy_level)))
-        bpm_factor = max(0.70, 1.0 - (max(0.0, bpm - 115.0) / 240.0))
+            base = 30.0 - 5.0 * float(min(1.0, max(0.0, energy_level)))
+        bpm_factor = max(0.80, 1.0 - (max(0.0, bpm - 125.0) / 300.0))
         base = base * bpm_factor
         loop_mult = 1.0
         if self.brain is not None and self.current is not None:
-            loop_mult = max(0.45, self.brain.preset_loop_penalty(self.current.path))
-        return float(max(3.5, min(13.5, base * loop_mult)))
+            loop_mult = max(0.55, self.brain.preset_loop_penalty(self.current.path))
+        return float(max(14.0, min(38.0, base * loop_mult)))
 
 
     def _mood_tiers(self, state: str) -> list[str]:

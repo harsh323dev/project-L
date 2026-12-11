@@ -354,9 +354,10 @@ class DualDeckHost:
 
         rms = float(np.sqrt(np.mean(stereo_f32 * stereo_f32) + 1e-12))
         if rms > 0.0015:
-            # Ultra-slow AGC (~4s release) preserves full dynamic kick/drop transients for projectM
-            target_gain = float(np.clip(0.20 / rms, 0.75, 5.0))
-            self._agc_gain = 0.996 * self._agc_gain + 0.004 * target_gain
+            # Responsive gain (~0.35s) keeps quiet & loud melodies vibrant without squashing kicks
+            target_gain = float(np.clip(0.22 / rms, 0.75, 5.5))
+            alpha = 0.05 if target_gain > self._agc_gain else 0.08
+            self._agc_gain = (1.0 - alpha) * self._agc_gain + alpha * target_gain
             scaled = np.tanh(stereo_f32 * self._agc_gain).astype(np.float32)
         else:
             scaled = stereo_f32
